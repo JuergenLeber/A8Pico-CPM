@@ -24,7 +24,9 @@ A8Pico-CPM/
 ├── engine/
 │   ├── hello.c              hello engine V4 (entry + command handler)
 │   ├── engine.ld            linker script (image @0, globals @0x01000000)
+│   ├── z80.c, z80.h         Z80 core, no RP2040 dependencies
 │   └── a8mpe_abi.h          interface (rev. 5, fields marked confirmed/likely/open)
+├── tests/                   host tests for the Z80 core (make test, make zex)
 ├── client/
 │   ├── client.s             Atari client (ca65), 8 KB cartridge, runs from RAM at $2000, OS off
 │   └── client.cfg           ld65 layout
@@ -96,6 +98,8 @@ Rules for engines:
 
 Descriptor as measured (1.6.56): version 1, size 0xB4, profile 2, `work_base 0x2000A220` (80 KB), regions `0x2000A220/0x14000`, `0x20003BC0/0x6000`, `0x2003C86C/0x2004`, `0x2003E898/0xF00`, `0x2002C6B0/0xF000`, `atari_in 0x2003C480`, `d5xx 0x2003BF80`, `buf60 0x2003C080`, `cart_buf 0x20028220`, VM interface `0x20003B8C`. All fields are in `a8mpe_abi.h`.
 
+From the 1.6.56 disassembly (not yet measured on hardware): the 8 KB pages (r2) are at `work_base + (bank + 14) * 0x2000`, i.e. `0x20026220` (bank 0) and `0x20028220` (bank 1). They lie **outside** the 80 KB work RAM, which ends at `0x2001E220`, so 64 KB of Z80 RAM plus 16 KB for the engine fit. The firmware sets the system clock to 250 MHz.
+
 Firmware addresses 1.6.56: validator `0x1000FE14`, descriptor builder `0x1001306C`, runtime loops `0x10015B02`/`0x1003FFD2`, bus loop `0x1003FCD8`, firmware command filter `0x10011E6C`.
 SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C1E`/`0x100400EA` (handler call).
 
@@ -126,7 +130,7 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 
 ## 8. Road to CP/M
 
-1. **Z80 core** (e.g. `z80.h` from floooh/chips, zlib license) in the engine; 64 KB Z80 RAM in `desc->work_base`. Code runs XIP from flash, so watch size and cache.
+1. **Z80 core:** done, `engine/z80.c` (own instruction-level core, about 5 KB of Thumb code, not yet linked into the engine). Passes ZEXDOC, ZEXALL (`make -j2 zex`) and the unit tests (`make test`). Estimate without flash cache misses: equivalent to a Z80 at about 20 MHz while it runs. 64 KB Z80 RAM go into `desc->work_base`.
 2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
    - `$D502…`: status bytes (output pending, cursor, drive activity)
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer

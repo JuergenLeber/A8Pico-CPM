@@ -54,6 +54,9 @@ rename it to `firmware/A8PicoCart-MPE.uf2`). It is not part of this repository.
 make check   # runs the firmware's own A8R1 validator (Unicorn) + an engine test run
 make sim     # end-to-end simulation: 6502 client (py65) ↔ bus model ↔ ARM engine (Unicorn)
 make probe   # compatibility check of a new firmware version against the known interface
+
+make test      # Z80 core unit tests (no firmware needed)
+make -j2 zex   # ZEXDOC + ZEXALL on the host (downloads both, about 20 s)
 ```
 
 ## How it works (short version)
@@ -76,7 +79,8 @@ and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view i
 ## Repository layout
 
 ```
-engine/     hello.c, engine.ld, a8mpe_abi.h      RP2040 side (C, clang/lld)
+engine/     hello.c, z80.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
+tests/      z80_unit.c, z80_com.c                host tests for the Z80 core
 client/     client.s, client.cfg                 Atari side (ca65), 8 KB cartridge image
 tools/      a8pack.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
 docs/       SUMMARY.md

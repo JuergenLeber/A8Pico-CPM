@@ -4,6 +4,8 @@
 #   make check FW=path/A8PicoCart-MPE.uf2   checks with the firmware's own validator
 #   make sim   FW=...                       end-to-end simulation (6502 + ARM)
 #   make probe FW=...                       compatibility check of a new firmware version
+#   make test                               Z80 core unit tests on the host
+#   make -j2 zex                            ZEXDOC + ZEXALL on the host
 #
 # Toolchain: LLVM clang + ld.lld (ARM), cc65 (ca65/ld65), Python 3 (requirements.txt)
 # macOS: brew install llvm lld cc65  ->  make LLVM=$(brew --prefix llvm)/bin/
@@ -55,7 +57,32 @@ sim: $(B)/A8HELLO.MPE
 probe: $(B)/A8HELLO.MPE
 	$(PY) tools/fwprobe.py $(FW) $(B)/A8HELLO.MPE
 
+# Z80 core on the host. ZEXDOC/ZEXALL (GPL, not part of this repo) are downloaded.
+HOSTCC ?= cc
+HOSTCFLAGS = -O2 -Wall -Wextra -Iengine
+ZEXURL  = https://raw.githubusercontent.com/superzazu/z80/master/roms
+ZEXSUM_zexdoc = 10b7c3972ff6765712ed160e5bd8750e4a13642f62b75711e062ef06a7f2f7b5
+ZEXSUM_zexall = af7e5d86146d390a68440fb85668648f14a648602da29a1816d2ef11459411ae
+
+$(B)/z80_unit $(B)/z80_com: $(B)/%: tests/%.c engine/z80.c engine/z80.h | $(B)
+	$(HOSTCC) $(HOSTCFLAGS) -o $@ $< engine/z80.c
+
+$(B)/%.com: | $(B)
+	curl -fsSL -o $@.tmp $(ZEXURL)/$*.cim
+	echo "$(ZEXSUM_$*)  $@.tmp" | shasum -a 256 -c -
+	mv $@.tmp $@
+
+test: $(B)/z80_unit
+	$(B)/z80_unit
+
+# full instruction test, about 20 s per suite: make -j2 zex
+zex: zexdoc zexall
+zexdoc zexall: %: $(B)/z80_com $(B)/%.com
+	$(B)/z80_com $(B)/$*.com > $(B)/$*.log || { cat $(B)/$*.log; exit 1; }
+	@tail -1 $(B)/$*.log | sed 's/^/$*: /'
+
 clean:
 	rm -rf $(B)
 
-.PHONY: all check sim probe clean
+.PHONY: all check sim probe test zex zexdoc zexall clean
+.SECONDARY:
