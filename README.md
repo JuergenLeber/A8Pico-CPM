@@ -18,11 +18,13 @@ bundled into an `.MPE` package that the firmware loads like its own VMs.
 ## Quick start
 
 Requirements: LLVM `clang` + `ld.lld` (ARM), [cc65](https://cc65.github.io/) (`ca65`/`ld65`),
-Python 3 with `pip install -r requirements.txt`.
+Python 3 with the packages from `requirements.txt` (in a virtual environment).
 
 ```sh
 # macOS
 brew install llvm lld cc65 python
+python3 -m venv .venv
+source .venv/bin/activate        # once per shell
 python3 -m pip install -r requirements.txt
 
 make LLVM=$(brew --prefix llvm)/bin/     # → build/A8HELLO.MPE

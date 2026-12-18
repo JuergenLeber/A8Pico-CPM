@@ -10,7 +10,8 @@
 
 LLVM   ?=
 CC      = $(LLVM)clang
-LD      = $(LLVM)ld.lld
+# Homebrew ships ld.lld in its own formula (lld), not in $(LLVM): fall back to PATH
+LD      = $(or $(wildcard $(LLVM)ld.lld),ld.lld)
 CA65   ?= ca65
 LD65   ?= ld65
 PY     ?= python3
