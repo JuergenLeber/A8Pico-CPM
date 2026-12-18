@@ -1,0 +1,5 @@
+build/
+firmware/
+__pycache__/
+*.MPE
+.DS_Store

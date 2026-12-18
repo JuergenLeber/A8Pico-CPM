@@ -1,0 +1,95 @@
+# A8Pico-CPM
+
+**CP/M for the Atari 8-bit (800XL/XE) via the A8PicoCart** — the Z80 is emulated on the
+cartridge's RP2040, the Atari acts as terminal (screen and keyboard).
+
+Packages built with this project run on the **unmodified** A8PicoCart MPE firmware
+(Mean Hamster Power Engine): a custom RP2040 engine (`A8R1`) plus a small 6502 client,
+bundled into an `.MPE` package that the firmware loads like its own VMs.
+
+> **Status (Dec 2026):** milestone 1 reached — the hello engine runs on real hardware
+> (Atari 800XL + A8PicoCart, firmware 1.6.56) and exchanges data with the Atari client.
+> The Z80/CP/M part is next.
+
+> **Unofficial.** This project is not affiliated with or endorsed by Mean Hamster Software or
+> the A8PicoCart authors. The interface was reconstructed for interoperability only; this
+> repository contains no MHS code and no firmware images.
+
+## Quick start
+
+Requirements: LLVM `clang` + `ld.lld` (ARM), [cc65](https://cc65.github.io/) (`ca65`/`ld65`),
+Python 3 with `pip install -r requirements.txt`.
+
+```sh
+# macOS
+brew install llvm lld cc65 python
+python3 -m pip install -r requirements.txt
+
+make LLVM=$(brew --prefix llvm)/bin/     # → build/A8HELLO.MPE
+```
+
+Copy `build/A8HELLO.MPE` to the root of the cartridge's storage and open it from HamsterOS or the
+cartridge menu. You should see:
+
+```
+A8PICO-CPM: A8R1 HELLO TEST V4
+CMD 20  D500=02  A000=..  #01
+MODE: VM (BANK $D501, DATA $D502)
+...
+HELLO FROM THE RP2040! THIS LINE CAME VIA $D502-$D57F. CALL #00000001
+AND THIS ONE COMES FROM THE 8K PAGE IN THE CARTRIDGE WINDOW $A000-$BFFF ...
+ENGINE RUNNING - READY FOR CP/M :-)
+```
+
+Press a key to switch between command `$20` (text) and `$21` (hex dump of the launch descriptor).
+
+### Testing without hardware
+
+Put the firmware UF2 into `firmware/` (the installer's `FIRMWARE.UPD` *is* a UF2 — just copy and
+rename it to `firmware/A8PicoCart-MPE.uf2`). It is not part of this repository.
+
+```sh
+make check   # runs the firmware's own A8R1 validator (Unicorn) + an engine test run
+make sim     # end-to-end simulation: 6502 client (py65) ↔ bus model ↔ ARM engine (Unicorn)
+make probe   # compatibility check of a new firmware version against the known interface
+```
+
+## How it works (short version)
+
+| Atari side | Meaning |
+|---|---|
+| `$D5E0–$D5EE` | 15 argument bytes |
+| `$D5EF` | write command (own commands from `$20`; `$12–$15` are taken by the firmware) |
+| `$D500` | `1` = busy, then the engine's status (`$02` = reply ready) |
+| `$D501` | bank 0/1 (alternates, double buffering) |
+| `$D502–$D57F` | 126 bytes reply page |
+| `$A000–$BFFF` | 8 KB reply page (cartridge window) |
+
+The engine is a relocatable Thumb binary that the firmware writes to flash (`0x10080200`, XIP)
+and calls once at start (`a8_entry`) and for every Atari command (`a8_command`).
+Details: formats, all loader checks, measured protocol, descriptor layout, firmware addresses
+and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view is
+[`engine/a8mpe_abi.h`](engine/a8mpe_abi.h).
+
+## Repository layout
+
+```
+engine/     hello.c, engine.ld, a8mpe_abi.h      RP2040 side (C, clang/lld)
+client/     client.s, client.cfg                 Atari side (ca65), 8 KB cartridge image
+tools/      a8pack.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
+docs/       SUMMARY.md
+.vscode/    build/check/sim tasks
+```
+
+## Roadmap
+
+1. ✔ Package format, loader rules and protocol reconstructed; hello engine runs on hardware
+2. Z80 core in the engine (64 KB Z80 RAM in the 80 KB work RAM), time slices driven by the client
+3. CP/M BIOS: console via the 8 KB page (80×24 text or ready-made ANTIC bitmap), keyboard via arguments
+4. Disk images via the firmware's file mapping (`vm->open_map`)
+5. Optionally: an open-source host implementation for the stock (open) A8PicoCart firmware
+
+## License
+
+MIT — see [LICENSE](LICENSE). Firmware images and MHS packages (GGVM, Doom, …) must not be
+committed to this repository.

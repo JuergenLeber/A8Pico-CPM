@@ -1,0 +1,141 @@
+# A8Pico-CPM: custom RP2040 engines (A8R1) for the A8PicoCart — status and technical summary
+
+As of: 2026-12-19 · Firmware: **A8PicoCart MPE 1.6.56** (tested on hardware), analysis also covers 1.6.39
+Goal: CP/M (Z80 emulation on the RP2040) as a package that runs on the **unmodified** MHS firmware.
+Milestone reached: **the hello engine runs on the real cartridge** and exchanges data with the Atari client.
+
+---
+
+## 1. Status
+
+| Check | Result |
+|---|---|
+| Hardware test Atari 800XL + A8PicoCart, firmware 1.6.56 | ✔ package loads, engine starts, commands `$20/$21` return text and descriptor dump; init command `$22` (V4) makes the 8 KB page visible from the first screen |
+| Original firmware validator under Unicorn | 1.6.39 (`0x1000ABD4`) and 1.6.56 (`0x1000FE14`): GGVM ✔, Tritari ✔, A8HELLO ✔, corrupted byte ✘ |
+| Simulation 6502 client ↔ bus model ↔ ARM engine | ✔ adjusted to the hardware measurements |
+| 1.6.39 ↔ 1.6.56 | format, loader, handler call and bus loop unchanged; descriptor 0xB4 instead of 0xAC bytes, bus interface 0x20 instead of 0x1C (both only appended) |
+
+## 2. Project layout
+
+```
+A8Pico-CPM/
+├── Makefile                 make | make check | make sim | make probe | make clean   (FW=… for the firmware UF2)
+├── requirements.txt         pyelftools, unicorn, py65, capstone
+├── engine/
+│   ├── hello.c              hello engine V4 (entry + command handler)
+│   ├── engine.ld            linker script (image @0, globals @0x01000000)
+│   └── a8mpe_abi.h          interface (rev. 5, fields marked confirmed/likely/open)
+├── client/
+│   ├── client.s             Atari client (ca65), 8 KB cartridge, runs from RAM at $2000, OS off
+│   └── client.cfg           ld65 layout
+├── tools/
+│   ├── a8pack.py            ELF → A8R1 → A8P1, `info` with all loader checks
+│   ├── fwcheck.py           firmware's own validator (located automatically) + engine test run
+│   ├── sim_client.py        end-to-end simulation 6502 + ARM with the measured protocol
+│   ├── fwprobe.py           compatibility check for new firmware versions
+│   └── re/                  analysis tools (UF2, disassembly, xrefs, A8P1 unpacker, 6502 disassembler)
+├── docs/SUMMARY.md          this document
+├── firmware/                put the MHS UF2 here (not in the repo). FIRMWARE.UPD from the installer IS a UF2.
+└── .vscode/                 tasks (build/check/sim), settings, extension recommendations
+```
+
+## 3. Toolchain (macOS)
+
+```sh
+brew install llvm lld cc65 python
+python3 -m pip install -r requirements.txt
+cp …/FIRMWARE.UPD firmware/A8PicoCart-MPE.uf2
+make LLVM=$(brew --prefix llvm)/bin/     # → build/A8HELLO.MPE
+make check    # firmware validator + engine run
+make sim      # simulated Atari screen
+make probe    # check a new firmware against the reconstructed interface
+```
+
+Apple clang ships without `ld.lld`, so use LLVM from Homebrew. The toolchain has been tested on Linux (clang/lld 18, cc65 2.19).
+
+## 4. Formats (verified)
+
+All checksums are plain **CRC32 (zlib)**.
+
+**A8P1 (package, `.MPE`):** header 0x80 (magic, version 1, file size, `crc32(file[0x80:])`, header size, entry count, entry size 0x80); fields +0x1C…+0x2C = mode (**VM packages: `1, 0, 0xFFFFFFFF, 0, 2`** like GGVM/Tritari); +0x30 header CRC (field = 0); +0x40 ID; +0x58 menu title. Directory entries of 0x80 bytes: name[64], flags, size, offset, size, CRC32. Contents: `client.bin` (8 KB) + `engine.a8r`.
+
+**A8R1 (engine):** header 0x200 | code image | section init data (each rounded up to 4 bytes) | relocations (8 bytes each).
+- +0x18 entry, +0x1C command handler **or** +0x20 init (exactly one of them ≠ 0), +0x30 flags = 0 (VM model), +0x34 header CRC, +0x0C CRC32 over `file[0x200:]`
+- VM model: only region type 1, offset 0x2000…0x4000, i.e. **at most 8 KB of globals**. Large buffers (e.g. 64 KB Z80 RAM) go into `desc->work_base` (80 KB).
+- Relocation: `where = kind<<24 | offset`, `target = kind<<24 | addend` (kind 0 = code, n = section n−1), strictly ascending; the word in the file = addend.
+- Runtime: code in flash at **0x10080200** (XIP), globals at region 1 + 0x2000 (1.6.56: `0x20005BC0`).
+
+## 5. Protocol Atari ↔ engine (measured on hardware, 1.6.56)
+
+```
+Atari client (RAM, OS off)                 Firmware                              Engine (RP2040)
+──────────────────────────                 ────────                              ───────────────
+                                           load, validate, flash package  ──►    a8_entry(desc) → 1
+STA $D5E0..$D5EE   arguments (15 B)
+STA $D5EF          command ($20…)   ──►    $D500 := 1 (busy)              ──►    a8_command(cmd, args, page8k, page, 0)
+LDA $D500 until ≠ 1                 ◄──    status 02: page → $D501..,     ◄──    return 0x02
+                                           $D501 := bank, 8K → $A000
+LDA $D502..$D57F   126-byte reply
+LDA $A000..$BFFF   8 KB reply (from the 2nd status-02 reply on)
+```
+
+| Element | Meaning |
+|---|---|
+| `$D5E0–$D5EE` | 15 argument bytes → `args` (r1) |
+| `$D5EF` | command → `cmd` (r0). **`$12–$15` are intercepted by the firmware**, so use own commands from `$20` |
+| `$D500` | `1` = busy, then the engine's return value |
+| `$D501` | bank 0/1, alternates on every status-02 reply (double buffering) |
+| `$D502–$D57F` | `page[2..0x7F]` (r3), 126 bytes |
+| `$D580–$D5FF` | a different 1 KB buffer (`desc+0x60`), sub-bank via `$D5EC & 7` (use still open) |
+| `$A000–$BFFF` | 8 KB page (r2), from the **second** status-02 reply on; the first one only switches modes, which is why the client sends `$22` (init) at startup |
+
+Rules for engines:
+- **`page` (r3) lives on the firmware's stack: write at most 256 bytes!** (The V2 diagnostic wrote 1 KB, which overwrote the stack and swallowed the first command.)
+- Status `0x02` = "reply ready" (copy + bank switch). Other values only set `$D500`. `0x01` is reserved, `0x88` = unknown command.
+- The client must run from RAM and switch off the OS ROM, because the cartridge window changes during a command.
+
+Descriptor as measured (1.6.56): version 1, size 0xB4, profile 2, `work_base 0x2000A220` (80 KB), regions `0x2000A220/0x14000`, `0x20003BC0/0x6000`, `0x2003C86C/0x2004`, `0x2003E898/0xF00`, `0x2002C6B0/0xF000`, `atari_in 0x2003C480`, `d5xx 0x2003BF80`, `buf60 0x2003C080`, `cart_buf 0x20028220`, VM interface `0x20003B8C`. All fields are in `a8mpe_abi.h`.
+
+Firmware addresses 1.6.56: validator `0x1000FE14`, descriptor builder `0x1001306C`, runtime loops `0x10015B02`/`0x1003FFD2`, bus loop `0x1003FCD8`, firmware command filter `0x10011E6C`.
+SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C1E`/`0x100400EA` (handler call).
+
+## 6. Testing on the cartridge
+
+1. Copy `build/A8HELLO.MPE` to the root of the cartridge storage and open it from HamsterOS or the menu.
+2. Expected after start (command `$20`):
+   - `D500=02`, lines 6–7: "HELLO FROM THE RP2040! THIS LINE CAME VIA $D502-$D57F…"
+   - lines 10–13: "AND THIS ONE COMES FROM THE 8K PAGE…" and "ENGINE RUNNING - READY FOR CP/M :-)"
+3. Any key: `$21` shows the descriptor as hex; next key back to `$20`, the call number increases.
+
+| Symptom | Meaning |
+|---|---|
+| Hearts instead of text | zero bytes — the data doesn't arrive at that address |
+| `$A000` lines show client code (`` `xX"…``) | 8 KB window not switched yet; check the init `$22`, or a second command helps |
+| Status 89 | handler got no page → wrong runtime mode; check A8P1 fields +0x24/+0x2C |
+| Command has no effect | number is intercepted by the firmware (`$12–$15`) |
+
+## 7. Open questions
+
+- Exact meaning of A8P1 +0x24 (0xFFFFFFFF) and of runtime modes 0/1/2 (`0x2003C664`)
+- The 1 KB buffer at `$D580` (`desc+0x60`): who fills it, and can the engine write it directly? (candidate for an extra 8 × 128 bytes)
+- 5th handler argument
+- Services table `desc+0xA4` (26 functions, not used by any known engine)
+- VM interface `desc+0x78`: `open_map(path, &blocks)` opens a file and returns 512-byte blocks straight from flash — the route for disk images. Write functions still unclear (probably via `/SYS/MPEWORK.BIN`)
+- Whether globals are zeroed at start (the engine initialises them itself)
+- On every new firmware, run `make probe FW=…` first; the addresses in this document are for 1.6.56
+
+## 8. Road to CP/M
+
+1. **Z80 core** (e.g. `z80.h` from floooh/chips, zlib license) in the engine; 64 KB Z80 RAM in `desc->work_base`. Code runs XIP from flash, so watch size and cache.
+2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
+   - `$D502…`: status bytes (output pending, cursor, drive activity)
+   - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer
+
+   Later: check whether `desc+0x74` (TIMER_IRQ_3) can keep the Z80 running without the Atari's clock.
+3. **BIOS:** CONIN gets key codes via the arguments `$D5E0…`; CONOUT writes into a terminal buffer (VT52/ADM-3A) in the engine; the engine renders, the Atari only displays.
+4. **Drives:** disk images via `vm->open_map()` (read directly through the block table); writing still to be figured out.
+5. **Client:** 80 columns via ANTIC F (320×192) straight from the cartridge window or from a RAM copy; CP/M keyboard mapping.
+
+## 9. Legal
+
+The header file and tools only describe the interface (interoperability, cf. §69e UrhG / Art. 6 of Directive 2009/24/EC) and contain no MHS code. Do not commit firmware UF2s or MHS packages to the repository. Check the MHS EULA before publishing. This is not legal advice.

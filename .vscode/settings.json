@@ -1,0 +1,5 @@
+{
+  "a8mpe.firmware": "firmware/A8PicoCart-MPE.uf2",
+  "files.associations": { "*.s": "ca65", "*.cfg": "ini" },
+  "C_Cpp.default.compilerArgs": ["--target=thumbv6m-none-eabi", "-ffreestanding", "-Iengine"]
+}
