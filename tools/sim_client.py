@@ -22,20 +22,16 @@ from unicorn.arm_const import *
 class Engine:
     def __init__(self, fw, eng):
         self.uc = F.make_uc(fw)
-        h, image, secs = F.relocate(eng, {t: 0x2000A370 for t in range(6)})
+        h, image, secs = F.relocate(eng, F.sect_bases())
         self.h = h
         self.uc.mem_write(F.ENGINE_BASE + 0x200, bytes(image))
         for b, d in secs:
             self.uc.mem_write(b, bytes(d))
         self.uc.hook_add(F.UC_HOOK_CODE, lambda uc, a, s, _: uc.emu_stop() if a == F.STOP else None)
-        self.desc = 0x2003B80C
-        self.D5 = 0x2003C0AC
-        dd = bytearray(0xAC)
-        struct.pack_into('<4I', dd, 0, 1, 0xAC, 0, 2)
-        struct.pack_into('<2I', dd, 0x20, 0x2000A370, 0x14000)
-        struct.pack_into('<I', dd, 0x5C, self.D5)
-        self.uc.mem_write(self.desc, bytes(dd))
-        assert self.call(h[6], self.desc) == 1, "a8_entry failed"
+        self.D5 = F.D5XX
+        self.bank = 1                        # the firmware starts with bank 1
+        self.uc.mem_write(F.DESC, F.make_desc())
+        assert self.call(h[6], F.DESC) == 1, "a8_entry failed"
 
     def call(self, fn, *a):
         uc = self.uc
@@ -50,14 +46,15 @@ class Engine:
         return uc.reg_read(UC_ARM_REG_R0) & 0xFF
 
     def command(self, cmd, args, d5):
-        page, argp = 0x2003C1AC, 0x20039000
+        page, argp, p8k = 0x2003C1AC, 0x20039000, F.PAGES8K[self.bank]
         self.uc.mem_write(argp, bytes(args))
         self.uc.mem_write(page, b'\0' * 256)
-        self.uc.mem_write(0x20020000, b'\0' * 0x2000)
         self.uc.mem_write(self.D5, bytes(d5))
-        st = self.call(self.h[7], cmd, argp, 0x20020000, page, 0)
+        st = self.call(self.h[7], cmd, argp, p8k, page, 0)
+        if st == 2:
+            self.bank ^= 1
         return (st, bytes(self.uc.mem_read(page, 256)), bytearray(self.uc.mem_read(self.D5, 256)),
-                bytes(self.uc.mem_read(0x20020000, 0x2000)))
+                bytes(self.uc.mem_read(p8k, 0x2000)))
 
 
 def main():
@@ -83,7 +80,7 @@ def main():
     args = bytearray(15)
     log = []
     state = {'key_until': 0, 'keys_left': keys, 'responses': 0, 'cart_buf': False,
-             'busmode': 1, 'bank': 0, 'buf60': bytes(1024)}
+             'busmode': 1, 'bank': 1, 'buf60': bytes(1024)}
 
     def rd_cart(addr):
         return cart[addr - 0xA000]

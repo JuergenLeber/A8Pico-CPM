@@ -27,6 +27,14 @@ STACK_TOP = 0x2003F000
 ENGINE_BASE = 0x10080000
 ROMTAB = 0x20009DE0           # bootrom function table (memset, memcpy, ...)
 ROMSTUBS = 0x20030100
+# Engine memory map as measured on hardware (1.6.56). The globals (region 1) and the
+# 8 KB pages lie OUTSIDE the 80 KB work RAM, so the engine may use all of it.
+WORK_BASE, WORK_SIZE = 0x2000A220, 0x14000
+REGION1 = 0x20003BC0          # globals at +0x2000
+PAGES8K = (0x20026220, 0x20028220)   # bank 0/1 = work base + (bank + 14) * 8 KB
+DESC, DESC_SIZE = 0x2003B6D8, 0xB4
+D5XX = 0x2003BF80
+TIMER = 0x40054000            # RP2040 timer, TIMERAWL at +0x28
 
 
 def load_fw(path):
@@ -63,6 +71,7 @@ def make_uc(fw):
     uc.mem_map(FLASH, 0x100000)
     uc.mem_write(FLASH, fw)
     uc.mem_map(RAM, 0x42000)
+    uc.mem_map(TIMER, 0x1000)                # plain memory: time stands still
     uc.mem_write(CB_ADDR, b'\x70\x47' * 8)   # bx lr
     uc.mem_write(STOP, b'\x00\xbf' * 4)      # nop
     # The firmware calls memset/memcpy through a bootrom pointer table in RAM
@@ -194,21 +203,28 @@ def relocate(eng, sect_bases):
     return h, image, secs
 
 
+def sect_bases():
+    """Region bases for relocate(); the VM model only allows type 1."""
+    return {1: REGION1}
+
+
+def make_desc():
+    dd = bytearray(DESC_SIZE)
+    struct.pack_into('<4I', dd, 0, 1, DESC_SIZE, 0, 2)
+    struct.pack_into('<2I', dd, 0x20, WORK_BASE, WORK_SIZE)
+    struct.pack_into('<I', dd, 0x5C, D5XX)
+    return bytes(dd)
+
+
 def run_engine(fw, eng):
     uc = make_uc(fw)
-    sect_bases = {t: 0x2000A370 for t in range(6)}     # region type 1 = work RAM-like (test)
-    h, image, secs = relocate(eng, sect_bases)
+    h, image, secs = relocate(eng, sect_bases())
     uc.mem_write(ENGINE_BASE + 0x200, bytes(image))
     for b, d in secs:
         uc.mem_write(b, bytes(d))
     uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, _: uc.emu_stop() if a == STOP else None)
 
-    desc = 0x2003B80C
-    dd = bytearray(0xAC)
-    struct.pack_into('<3I', dd, 0, 1, 0xAC, 0)
-    struct.pack_into('<I', dd, 0x0C, 2)
-    struct.pack_into('<2I', dd, 0x20, 0x2000A370, 0x14000)
-    uc.mem_write(desc, bytes(dd))
+    uc.mem_write(DESC, make_desc())
 
     def call(fn, *args):
         regs = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
@@ -223,16 +239,16 @@ def run_engine(fw, eng):
         return uc.reg_read(UC_ARM_REG_R0)
 
     entry, cmdfn = h[6], h[7]
-    print(f"  a8_entry(desc) -> {call(entry, desc)}")
+    print(f"  a8_entry(desc) -> {call(entry, DESC)}")
     page, args = 0x2003C1AC, 0x20039000
     uc.mem_write(args, bytes(range(1, 16)))
     for c in (0x20, 0x21, 0x20, 0x55):
         uc.mem_write(page, b'\0' * 256)
-        st = call(cmdfn, c, args, 0x20020000, page, 0)
+        st = call(cmdfn, c, args, PAGES8K[1], page, 0)
         p = bytes(uc.mem_read(page + 2, 126))
         print(f"  cmd {c:#04x} -> status {st:#04x}")
         if c == 0x20:
-            print("     $A000: |" + bytes(uc.mem_read(0x20020000, 80)).decode('ascii', 'replace') + "|")
+            print("     $A000: |" + bytes(uc.mem_read(PAGES8K[1], 80)).decode('ascii', 'replace') + "|")
             for i in range(0, 126, 32):
                 print("     |" + p[i:i + 32].decode('ascii', 'replace') + "|")
         elif st == 2:
