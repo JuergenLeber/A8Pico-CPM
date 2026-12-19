@@ -14,13 +14,17 @@
  * Z80 side: original CCP (E400h) and BDOS (EC06h) for 64K. The BIOS is a JP table at
  * FA00h; every target is OUT (function),A / RET and z80_out() does the work.
  *
- * Drives, both with 1 KB blocks, 64 sectors per track and no skew:
+ * Drives, all with 64 sectors per track and no skew:
  *   A: read-only image in flash
  *   B: 256 KB on the cartridge storage, in 64 files of 4 KB (/CPM/B/B00.DAT-B63.DAT; a
  *      missing file reads as empty). Four of them are cached in the 16 KB work RAM
  *      behind the Z80 memory. Changes are saved at every warm start, when the Z80 has
  *      been waiting for a key for a moment, and when the cache needs the space.
  *      Without usable file services in the firmware, B: is a 16 KB RAM disk instead.
+ *   C: read-only view of the normal files in the cartridge folder /CPM/C. Its directory is
+ *      made up from the folder whenever the BDOS logs the drive in (after a warm start).
+ *      Every file occupies consecutive 4 KB blocks, which share the cache with B:.
+ *      EXPORT.COM writes files into the folder, CD.COM selects a subfolder (F_EXPORT).
  */
 #include "a8mpe_abi.h"
 #include "cartfile.h"
@@ -45,23 +49,32 @@
 #define BIOS        0xFA00
 #define BIOS_STUBS  (BIOS + 0x40)
 #define DPH         (BIOS + 0x80)       /* 16 bytes per drive */
-#define DPB         (BIOS + 0xA0)       /* 16 bytes per drive (15 used) */
+#define DPB         (BIOS + 0xB0)       /* 16 bytes per drive (15 used) */
 #define DIRBUF      (BIOS + 0x100)
-#define ALV         (BIOS + 0x180)      /* 32 bytes per drive = up to 256 blocks */
+#define ALV         (BIOS + 0x180)      /* A:, B: 32 bytes = 256 blocks, C: 256 bytes */
 #define IOBYTE      0x0003
 #define CDISK       0x0004
 #define SYS_SIZE    (BIOS - CCP)
 #define BIOS_FUNCS  17
 enum { F_BOOT, F_WBOOT, F_CONST, F_CONIN, F_CONOUT, F_LIST, F_PUNCH, F_READER, F_HOME,
        F_SELDSK, F_SETTRK, F_SETSEC, F_SETDMA, F_READ, F_WRITE, F_LISTST, F_SECTRAN,
-       F_BENCH = 0x40 };                /* not part of CP/M, used by SPEED.COM */
+       F_BENCH = 0x40,                  /* not part of CP/M, used by SPEED.COM */
+       F_EXPORT = 0x41 };               /* used by EXPORT.COM and CD.COM, see export() */
 
-#define DRIVES      2
+#define DRIVES      3
+enum { DRIVE_A, DRIVE_B, DRIVE_C };
 #define SPT         64                  /* 128-byte sectors per track */
 #define RAMDISK     0x4000              /* also the size of the cache */
 #define CHUNK       0x1000              /* size of a file of drive B: */
 #define CHUNKS      64
 #define SLOTS       (RAMDISK / CHUNK)
+#define NO_CHUNK    0xFFFF
+#define C_DIR       "/CPM/C/"
+#define C_MAXDIR    (CF_MAXPATH - 12)   /* leaves room for NAME.EXT */
+#define C_BLOCKS    2048                /* of 4 KB = 8 MB, the maximum of CP/M 2.2 */
+#define C_DIRBLOCKS 3                   /* 384 entries: enough for C_FILES files in 8 MB */
+#define C_FILES     128
+#define C_CHUNK     0x1000              /* cache number of block 0 of C: */
 #define SAVE_DELAY  25                  /* slices waiting for a key before saving */
 
 extern const uint8_t cpm_sys[], disk_a[], disk_a_end[];     /* blobs.s */
@@ -78,11 +91,21 @@ static uint8_t  g_keys[32], g_kin, g_kout, g_kseq;
 static uint8_t  g_wait;                     /* CONIN without a key: end the slice */
 static uint8_t  g_bench;                    /* 1 = start requested, 2 = report requested */
 static uint8_t  g_booted, g_files;          /* g_files: B: is on the cartridge storage */
-static uint8_t  g_chunk[SLOTS], g_changed[SLOTS];       /* cache; chunk 0xFF = free */
+static uint16_t g_chunk[SLOTS];             /* cache: chunk of B:, C_CHUNK + block of C: */
+static uint8_t  g_changed[SLOTS];
 static uint32_t g_used[SLOTS], g_clock;
 static uint8_t  g_unsaved, g_savefail, g_idle;
 static uint8_t  g_drive;
 static uint16_t g_track, g_sector, g_dma;
+static struct {                             /* files of C: */
+    uint32_t size;
+    uint16_t start;                         /* first block */
+    char     name[11];                      /* as in a CP/M directory */
+} g_cfile[C_FILES];
+static uint32_t g_cfiles;
+static char     g_cdir[C_MAXDIR];           /* folder shown as C:, ends with a slash */
+static a8_dirent_t g_ent[8];
+static uint32_t g_export;                   /* bytes still missing in the exported file */
 static uint32_t g_bt, g_bus, g_bstart;      /* T-states, microseconds in slices, start */
 
 static uint32_t now_us(void)
@@ -225,7 +248,8 @@ static void render(uint8_t *p)
 /* ---------------------------------------------------------------- disks */
 static uint32_t disk_size(uint32_t drive)
 {
-    if (!drive) return (uint32_t)(disk_a_end - disk_a);
+    if (drive == DRIVE_A) return (uint32_t)(disk_a_end - disk_a);
+    if (drive == DRIVE_C) return C_BLOCKS * CHUNK;
     return g_files ? CHUNKS * CHUNK : RAMDISK;
 }
 
@@ -262,13 +286,163 @@ static int disk_save(uint8_t *cache)
     return 1;
 }
 
+/* characters allowed in file names by both CP/M and FAT */
+static int name_char(uint32_t c)
+{
+    static const char bad[] = "\"*,./:;<=>?[\\]|";
+    if (c <= ' ' || c >= 0x7F) return 0;
+    for (uint32_t i = 0; bad[i]; i++)
+        if (c == (uint8_t)bad[i]) return 0;
+    return 1;
+}
+
+/* "name.ext" -> "NAME    EXT"; 0 if it is not a possible CP/M name */
+static int cpm_name(char *to, const char *s)
+{
+    uint32_t i = 0, end = 8;
+    for (uint32_t n = 0; n < 11; n++) to[n] = ' ';
+    for (; *s; s++) {
+        uint32_t c = (uint8_t)*s;
+        if (c == '.' && end == 8 && i) { i = 8; end = 11; continue; }
+        if (i >= end || !name_char(c)) return 0;
+        to[i++] = (char)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    }
+    return i != 0;
+}
+
+/* "NAME    EXT" (attribute bits are ignored) -> path in the folder of C:; 0 if impossible */
+static int c_path(char *p, const char *name)
+{
+    uint32_t i, gap = 0;
+    for (i = 0; g_cdir[i]; i++) *p++ = g_cdir[i];
+    for (i = 0; i < 11; i++) {
+        uint32_t c = name[i] & 0x7F;
+        if (i == 8) gap = 0;
+        if (c == ' ') {
+            if (!i) return 0;
+            gap = 1;
+            continue;
+        }
+        if (gap || !name_char(c)) return 0;
+        if (i == 8) *p++ = '.';
+        *p++ = (char)c;
+    }
+    *p = 0;
+    return 1;
+}
+
+/* lists a folder given with a slash at the end, see cf_list */
+static int c_list(const char *dir, uint32_t start, uint32_t max)
+{
+    char path[C_MAXDIR];
+    uint32_t i = 0;
+    while ((path[i] = dir[i]) != 0) i++;
+    path[i - 1] = 0;
+    return cf_list(path, start, g_ent, max);
+}
+
+static uint32_t blocks_of(uint32_t size) { return (size + CHUNK - 1) / CHUNK; }
+
+/* reads the folder; files that do not fit CP/M are left out. 0 = folder not readable */
+static int c_login(void)
+{
+    uint32_t block = C_DIRBLOCKS, start = 0;
+    const uint32_t max = sizeof g_ent / sizeof *g_ent;
+    int r;
+
+    for (uint32_t i = 0; i < SLOTS; i++)
+        if (g_chunk[i] >= C_CHUNK && g_chunk[i] != NO_CHUNK) {
+            g_chunk[i] = NO_CHUNK;
+            g_used[i] = 0;
+        }
+    g_cfiles = 0;
+    do {
+        r = c_list(g_cdir, start, max);
+        if (r == CF_NOTFOUND) break;            /* no folder: empty disk */
+        if (r == CF_RANGE && start) break;      /* the firmware cannot list the rest */
+        if (r < 0) return 0;
+        for (int i = 0; i < r && g_cfiles < C_FILES; i++) {
+            const a8_dirent_t *e = &g_ent[i];
+            if (e->is_dir || e->size > (C_BLOCKS - block) * CHUNK
+                || !cpm_name(g_cfile[g_cfiles].name, e->name))
+                continue;
+            g_cfile[g_cfiles].size = e->size;
+            g_cfile[g_cfiles++].start = (uint16_t)block;
+            block += blocks_of(e->size);
+        }
+        start += max;
+    } while (r == (int)max && g_cfiles < C_FILES);
+    return 1;
+}
+
+/* directory entry n of C:. One entry describes up to 32 KB (8 blocks, 2 extents). */
+static void c_entry(uint8_t *p, uint32_t n)
+{
+    uint32_t i, f, recs = 0, ext, high;
+    for (i = 0; i < 32; i++) p[i] = 0;
+    for (f = 0; f < g_cfiles; f++) {
+        uint32_t entries;
+        recs = (g_cfile[f].size + 127) / 128;
+        entries = recs ? (recs + 255) / 256 : 1;
+        if (n < entries) break;
+        n -= entries;
+    }
+    if (f == g_cfiles) {
+        p[0] = 0xE5;
+        return;
+    }
+    recs -= n * 256;
+    if (recs > 256) recs = 256;
+    high = recs > 128;
+    ext = n * 2 + high;
+    for (i = 0; i < 11; i++) p[1 + i] = (uint8_t)g_cfile[f].name[i];
+    p[12] = ext & 31;
+    p[14] = (uint8_t)(ext >> 5);
+    p[15] = (uint8_t)(recs - high * 128);
+    for (i = 0; i * 32 < recs; i++) {
+        uint32_t b = g_cfile[f].start + n * 8 + i;
+        p[16 + 2 * i] = (uint8_t)b;
+        p[17 + 2 * i] = (uint8_t)(b >> 8);
+    }
+}
+
+/* fills p with a block of C:; 0 on errors */
+static int c_block(uint8_t *p, uint32_t block)
+{
+    if (block < C_DIRBLOCKS) {
+        for (uint32_t i = 0; i < CHUNK / 32; i++) c_entry(p + i * 32, block * (CHUNK / 32) + i);
+        return 1;
+    }
+    for (uint32_t f = 0; f < g_cfiles; f++) {
+        uint32_t off, len;
+        char path[CF_MAXPATH];
+        if (block < g_cfile[f].start
+            || block >= g_cfile[f].start + blocks_of(g_cfile[f].size)) continue;
+        off = (block - g_cfile[f].start) * CHUNK;
+        len = g_cfile[f].size - off;
+        if (len > CHUNK) len = CHUNK;
+        for (uint32_t i = len; i < CHUNK; i++) p[i] = 0x1A;
+        return c_path(path, g_cfile[f].name) && cf_read(path, off, p, len) == CF_OK;
+    }
+    return 0;
+}
+
+static int b_chunk(uint8_t *p, uint32_t chunk)
+{
+    char path[16];
+    int r;
+    chunk_path(path, chunk);
+    r = cf_read(path, 0, p, CHUNK);
+    if (r == CF_NOTFOUND)
+        for (uint32_t i = 0; i < CHUNK; i++) p[i] = 0xE5;
+    return r == CF_OK || r == CF_NOTFOUND;
+}
+
 /* returns the cached chunk or 0 on errors */
 static uint8_t *chunk_get(uint8_t *cache, uint32_t chunk)
 {
     uint32_t i, best = 0;
     uint8_t *p;
-    char path[16];
-    int r;
 
     g_clock++;
     for (i = 0; i < SLOTS; i++) {
@@ -282,15 +456,10 @@ static uint8_t *chunk_get(uint8_t *cache, uint32_t chunk)
         if (g_chunk[best] ? !slot_save(cache, best) : !disk_save(cache)) return 0;
     }
     p = cache + best * CHUNK;
-    g_chunk[best] = 0xFF;
+    g_chunk[best] = NO_CHUNK;
     g_used[best] = 0;
-    chunk_path(path, chunk);
-    r = cf_read(path, p, CHUNK);
-    if (r == CF_NOTFOUND)
-        for (i = 0; i < CHUNK; i++) p[i] = 0xE5;
-    else if (r != CF_OK)
-        return 0;
-    g_chunk[best] = (uint8_t)chunk;
+    if (chunk >= C_CHUNK ? !c_block(p, chunk - C_CHUNK) : !b_chunk(p, chunk)) return 0;
+    g_chunk[best] = (uint16_t)chunk;
     g_used[best] = g_clock;
     return p;
 }
@@ -302,14 +471,15 @@ static uint8_t disk_io(uint8_t *mem, int write)
     uint8_t *ram = mem + 0x10000;
     const uint8_t *src;
 
-    if (g_drive >= DRIVES || g_sector >= SPT || pos >= disk_size(g_drive) || (write && !g_drive))
+    if (g_drive >= DRIVES || g_sector >= SPT || pos >= disk_size(g_drive)
+        || (write && g_drive != DRIVE_B))
         return 1;
-    if (!g_drive) {
+    if (g_drive == DRIVE_A) {
         src = disk_a + pos;
     } else if (!g_files) {
         src = ram + pos;
     } else {
-        src = chunk_get(ram, pos / CHUNK);
+        src = chunk_get(ram, pos / CHUNK + (g_drive == DRIVE_C ? C_CHUNK : 0));
         if (!src) return 1;
         if (write) {
             g_changed[(uint32_t)(src - ram) / CHUNK] = 1;
@@ -320,7 +490,7 @@ static uint8_t disk_io(uint8_t *mem, int write)
     }
     for (uint32_t i = 0; i < 128; i++) {
         uint8_t *m = &mem[(uint16_t)(g_dma + i)];
-        if (write) ((uint8_t *)src)[i] = *m;    /* never drive A:, see above */
+        if (write) ((uint8_t *)src)[i] = *m;    /* only drive B:, see above */
         else *m = src[i];
     }
     return 0;
@@ -332,7 +502,7 @@ static void disk_init(uint8_t *cache)
     g_clock = 0;
     g_unsaved = g_savefail = g_idle = 0;
     for (uint32_t i = 0; i < SLOTS; i++) {
-        g_chunk[i] = 0xFF;
+        g_chunk[i] = NO_CHUNK;
         g_changed[i] = 0;
         g_used[i] = 0;
     }
@@ -341,6 +511,102 @@ static void disk_init(uint8_t *cache)
         g_files = 0;
         for (uint32_t i = 0; i < RAMDISK; i++) cache[i] = 0xE5;     /* empty directory */
     }
+}
+
+/* CD.COM: the command line at 'arg' (length, text) selects the folder of C:. Names may
+ * contain spaces. Without a name it shows the folder and its subfolders. */
+static uint8_t change_dir(const uint8_t *mem, uint16_t arg)
+{
+    static const char root[] = C_DIR;
+    char dir[C_MAXDIR];
+    uint32_t i, n = 0, len = mem[arg];
+    const uint32_t max = sizeof g_ent / sizeof *g_ent;
+    int r;
+
+#define ARG(k) (mem[(uint16_t)(arg + 1 + (k))])
+    if (!g_files) { con_str("Not available\r\n"); return 1; }
+    while (len && ARG(len - 1) == ' ') len--;
+    for (i = 0; i < len && ARG(i) == ' '; i++) ;
+    if (i < len) {
+        const char *from = ARG(i) == '/' || ARG(i) == '\\' ? root : g_cdir;
+        while ((dir[n] = from[n]) != 0) n++;
+        while (i < len) {
+            uint32_t start = i, size;
+            while (i < len && ARG(i) != '/' && ARG(i) != '\\') i++;
+            size = i++ - start;
+            if (!size || (size == 1 && ARG(start) == '.')) continue;
+            if (size == 2 && ARG(start) == '.' && ARG(start + 1) == '.') {
+                if (n > sizeof root - 1) do n--; while (dir[n - 1] != '/');
+                continue;
+            }
+            if (n + size + 2 > sizeof dir) goto bad;
+            for (uint32_t k = 0; k < size; k++) dir[n++] = (char)ARG(start + k);
+            dir[n++] = '/';
+        }
+        dir[n] = 0;
+        r = c_list(dir, 0, 1);
+        /* /CPM/C itself may be missing, then the drive is empty */
+        if (r < 0 && r != CF_RANGE && n > sizeof root - 1) goto bad;
+        for (i = 0; i <= n; i++) g_cdir[i] = dir[i];
+        con_str("C: = ");
+        con_str(g_cdir);
+        return 0;
+    }
+#undef ARG
+    con_str("C: = ");
+    con_str(g_cdir);
+    for (i = 0;; i += max) {
+        r = c_list(g_cdir, i, max);
+        for (int k = 0; k < r; k++)
+            if (g_ent[k].is_dir && g_ent[k].name[0] != '.') {
+                con_str("\r\n  ");
+                con_str(g_ent[k].name);
+                con_out('/');
+            }
+        if (r < (int)max) return 0;
+    }
+bad:
+    con_str("Folder not found");
+    return 1;
+}
+
+/* EXPORT.COM writes a file into the folder of C:. Register C =
+ *   1  begin: DE = FCB with the name, HL = records, B = bytes to leave out at the end
+ *   2  the next 128 bytes are at DE
+ *   3  end
+ *   4  CD.COM: change_dir(DE)
+ * Returns 0 = OK, 1 = error (the file is cancelled, an old one is still there). */
+static uint8_t export(z80_t *z)
+{
+    uint8_t buf[128];
+    char path[CF_MAXPATH];
+    uint32_t i, len;
+
+    switch (z->c) {
+    case 1:
+        cf_cancel();
+        /* B: cannot save anything while the file is open */
+        if (!g_files || !disk_save(z->mem + 0x10000)) return 1;
+        for (i = 0; i < 11; i++) buf[i] = z->mem[(uint16_t)(z->de + 1 + i)];
+        g_export = z->hl * 128u;
+        if (z->b > 128 || z->b > g_export || !c_path(path, (char *)buf)) return 1;
+        g_export -= z->b;
+        return cf_create(path, g_export) != CF_OK;
+    case 2:
+        len = g_export < 128 ? g_export : 128;
+        if (!len) return 0;
+        for (i = 0; i < len; i++) buf[i] = z->mem[(uint16_t)(z->de + i)];
+        g_export -= len;
+        return cf_append(buf, len) != CF_OK;
+    case 3:
+        if (!g_export) return cf_commit() != CF_OK;
+        break;
+    case 4:
+        cf_cancel();
+        return change_dir(z->mem, z->de);
+    }
+    cf_cancel();
+    return 1;
 }
 
 /* ---------------------------------------------------------------- system start */
@@ -362,7 +628,12 @@ static void make_bios(uint8_t *mem)
         put16(b, SPT);
         b[2] = 3; b[3] = 7; b[4] = 0;           /* BSH, BLM, EXM: 1 KB blocks */
         put16(b + 5, disk_size(d) / 1024 - 1);  /* DSM */
-        if (d && g_files) {
+        if (d == DRIVE_C) {
+            b[2] = 5; b[3] = 31; b[4] = 1;      /* 4 KB blocks, 2 extents per entry */
+            put16(b + 5, C_BLOCKS - 1);
+            put16(b + 7, C_DIRBLOCKS * CHUNK / 32 - 1);
+            b[9] = 0xE0;
+        } else if (d && g_files) {
             put16(b + 7, 127);                  /* DRM: 128 directory entries = 4 blocks */
             b[9] = 0xF0;                        /* AL0; AL1, CKS, OFF = 0 */
         } else {
@@ -375,6 +646,7 @@ static void make_bios(uint8_t *mem)
 /* warm start: reload CCP and BDOS; the rest of the memory stays as it is (SAVE) */
 static void boot(uint8_t *mem)
 {
+    cf_cancel();                                /* EXPORT was interrupted */
     if (!disk_save(mem + 0x10000)) con_str("\r\nDrive B: could not be saved!\r\n");
     for (uint32_t i = 0; i < SYS_SIZE; i++) mem[CCP + i] = cpm_sys[i];
     make_bios(mem);
@@ -423,6 +695,10 @@ void z80_out(z80_t *z, uint16_t port, uint8_t val)
         break;
     case F_SELDSK:
         z->hl = 0;
+        if (z->c == DRIVE_C && (!g_files || (!(z->e & 1) && !c_login()))) {
+            if ((z->mem[CDISK] & 15) == DRIVE_C) z->mem[CDISK] = 0;     /* else an endless loop */
+            break;
+        }
         if (z->c < DRIVES) {
             g_drive = z->c;
             z->hl = (uint16_t)(DPH + 16 * z->c);
@@ -435,6 +711,7 @@ void z80_out(z80_t *z, uint16_t port, uint8_t val)
     case F_WRITE:  z->a = disk_io(z->mem, 1); break;
     case F_LISTST: z->a = 0xFF; break;          /* no printer: LIST accepts and drops */
     case F_SECTRAN: z->hl = z->bc; break;
+    case F_EXPORT: z->a = export(z); break;
     case F_BENCH:
         g_bench = val ? 1 : 2;
         z->stop = 1;
@@ -486,6 +763,7 @@ static void run_slice(void)
 /* ---------------------------------------------------------------- engine interface */
 static void cold_start(uint8_t *mem)
 {
+    cf_cancel();
     if (g_booted) disk_save(mem + 0x10000);
     disk_init(mem + 0x10000);
     g_booted = 1;
@@ -493,10 +771,12 @@ static void cold_start(uint8_t *mem)
     g_kin = g_kout = g_kseq = g_bench = 0;
     g_bt = g_bus = g_bstart = 0;
     g_inv = g_esc = 0;
+    for (uint32_t i = 0; i < sizeof C_DIR; i++) g_cdir[i] = C_DIR[i];
     font_init();
     scr_clear();
     con_str("A8PICO-CPM  64K CP/M 2.2\r\nA: read-only disk  B: ");
     con_str(g_files ? "256K on the cartridge\r\n" : "16K RAM disk (not saved)\r\n");
+    if (g_files) con_str("C: read-only, shows the files in the folder /CPM/C\r\n");
     boot(mem);
     g_dirty = 1;
 }

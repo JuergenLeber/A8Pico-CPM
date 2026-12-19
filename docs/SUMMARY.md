@@ -36,6 +36,7 @@ A8Pico-CPM/
 │   ├── client.s             Atari client (ca65), 8 KB cartridge, runs from RAM at $2000, OS off
 │   └── client.cfg           ld65 layout
 ├── tools/
+│   ├── asm80.py             small 8080 assembler for cpm/export.asm (EXPORT.COM)
 │   ├── mkdisk.py            CP/M system file and drive A: from the z80pack downloads + disk/
 │   ├── a8pack.py            ELF → A8R1 → A8P1, `info` with all loader checks
 │   ├── fwcheck.py           firmware's own validator (located automatically) + engine test run
@@ -117,8 +118,11 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 
 Own files can be read and written with absolute paths (`/SYS` and some system files are protected). Signatures and error codes are in `a8mpe_abi.h`, the wrapper is `engine/cartfile.c`.
 
+- `+0x10` list_dir(path, start, entries, max ≤ 16): entries of 0x68 bytes (name, size, folder flag), returns their number. Gives the long name, not the 8.3 alias. A name of more than 94 characters ends the listing with -3
+- `+0x18` stat(path, entry)
 - `+0x14` read(path, offset, buffer, length ≤ 4096), `+0x2C` mkdir, `+0x30` remove, `+0x34` rename
 - `+0x1C` create, `+0x20` write, `+0x24` commit, `+0x28` abort: a file is always written as a whole. The old one is replaced only after commit has read the new one back and compared the CRC32
+- Other files can be read while a write is open (the firmware allows this explicitly); listing a folder then returns -5
 - Available to VM packages from `a8_entry` (read) or the first command (write) on. A mapping via `open_map()` blocks them
 
 ## 6. Testing on the cartridge
@@ -141,7 +145,7 @@ Own files can be read and written with absolute paths (`/SYS` and some system fi
 - Exact meaning of A8P1 +0x24 (0xFFFFFFFF) and of runtime modes 0/1/2 (`0x2003C664`)
 - The 1 KB buffer at `$D580` (`desc+0x60`): who fills it, and can the engine write it directly? (candidate for an extra 8 × 128 bytes)
 - 5th handler argument
-- Remaining functions of the services table (`0x10`, `0x18`, `0x38`–`0x74`)
+- Remaining functions of the services table (`0x38`–`0x74`)
 - VM interface `desc+0x78`: `open_map(path, &blocks)` opens a file and returns 512-byte blocks straight from flash. `+0x1C/+0x20/+0x24` write the shared work file `/SYS/MPEWORK.BIN` (begin, write, finish)
 - Whether globals are zeroed at start (the engine initialises them itself)
 - On every new firmware, run `make probe FW=…` first; the addresses in this document are for 1.6.56
@@ -157,9 +161,11 @@ Own files can be read and written with absolute paths (`/SYS` and some system fi
    - Display straight from `$A000`, keyboard and echo confirmed on hardware. The client switches banks in the vertical blank
    **CP/M 2.2:** runs on hardware (800XL, 1.6.56): DIR, STAT, TYPE, PIP, SPEED.
    - original CCP `E400h` and BDOS `EC06h`; a warm start reloads both from flash
-   - both drives: 1 KB blocks, 64 sectors per track, 64 directory entries, no skew
+   - A: and B: 1 KB blocks, 64 sectors per track, 64 (A:) or 128 (B:) directory entries, no skew
    - A: = image in the engine (flash, read-only; a write returns a BIOS error). The 1.6.56 validator accepts engines of 384 KB, but not 512 KB
-   - B: = 256 KB in 64 files `/CPM/B/B00.DAT`–`B63.DAT` of 4 KB (chunk n = bytes n × 4096 of the disk; a missing file = empty), 4 chunks cached at `work_base + 0x10000`. Saved at every warm start, after 25 slices of waiting for a key, and when the cache is full; the directory (chunk 0) last. Simulated with the real service code of 1.6.56, hardware test pending. Fallback without services: 16 KB RAM disk
+   - B: = 256 KB in 64 files `/CPM/B/B00.DAT`–`B63.DAT` of 4 KB (chunk n = bytes n × 4096 of the disk; a missing file = empty), 4 chunks cached at `work_base + 0x10000`. Saved at every warm start, after 25 slices of waiting for a key, and when the cache is full; the directory (chunk 0) last. Confirmed on hardware. Fallback without services: 16 KB RAM disk
+   - C: = read-only view of `/CPM/C`. The directory is made up from the folder when the BDOS logs the drive in (SELDSK with E bit 0 = 0, i.e. after every warm start). 2048 blocks of 4 KB (EXM 1), the first 3 hold 384 directory entries; every file occupies consecutive blocks, which go through the same cache as B:. The last record is filled with 1Ah
+   - `EXPORT.COM` (`cpm/export.asm`) writes to `/CPM/C` via port 41h: C = 1 begin, 2 next 128 bytes, 3 end. Trailing 1Ah bytes of the last record are left out. B: is saved first, because nothing else can be written while the file is open; a warm start cancels an unfinished export. `CD.COM` (C = 4, DE = command line) selects the folder of C: below `/CPM/C`; a cold start goes back to it. C: is confirmed on hardware (WordStar 3.30 runs from it); CD and EXPORT are simulated with the real service code of 1.6.56, hardware test pending
 2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
    - `$D502…`: status bytes (output pending, cursor, drive activity)
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer

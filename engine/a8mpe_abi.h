@@ -211,21 +211,32 @@ typedef struct {
  *   - Results: >= 0 OK, -1 invalid argument or file system error, -2 not available now,
  *     -3 size/offset out of range, -4 not found, -5 busy (a write is open),
  *     -7 exists already, -8 wrong token or no write open
+ *   - Reading other files is allowed while a write is open, list_dir and stat are not (-5).
  *   - One file at a time can be written, only as a whole and in order: create, write...,
  *     commit. The old file stays valid until commit has read the new one back and
  *     compared its CRC32; any failure restores it.
  *   - Mapping a file with vm->open_map() blocks create/mkdir/remove/rename (-2). */
 typedef struct { uint32_t serial, session; } a8_token_t;    /* passed by value */
 
+typedef struct {
+    char     name[0x60];       /* long name if there is one, max. 94 characters */
+    uint32_t size;             /* 0x60 */
+    uint8_t  is_dir;           /* 0x64 */
+    uint8_t  zero[3];
+} a8_dirent_t;
+
 typedef struct a8_services {
     uint32_t version;          /* 0x00 = 1 */
     uint32_t size;             /* 0x04 = 0x78 */
     uint32_t caps;             /* 0x08 = 0x00018DBF capability bitmask [likely] */
     uint32_t reserved;
-    void    *list_dir;         /* 0x10                               [open] */
+    int    (*list_dir)(const void *ctx, const char *path, uint32_t start, a8_dirent_t *ent,
+                       uint32_t max);
+                               /* 0x10 entries from number 'start' on, max = 1..16; returns
+                                  their number. -3 if a name is too long */
     int    (*read)(const void *ctx, const char *path, uint32_t offset, void *buf, uint32_t len);
                                /* 0x14 len <= 4096; returns the number of bytes read */
-    void    *stat;             /* 0x18 (ctx, path, info[0x68])       [likely] */
+    int    (*stat)(const void *ctx, const char *path, a8_dirent_t *ent);   /* 0x18 */
     int    (*create)(const void *ctx, const char *path, uint32_t size, uint32_t crc32,
                      uint32_t flags, a8_token_t *token);
                                /* 0x1c flags bit0 = replace an existing file,

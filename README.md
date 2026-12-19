@@ -7,9 +7,8 @@ Packages built with this project run on the **unmodified** A8PicoCart MPE firmwa
 (Mean Hamster Power Engine): a custom RP2040 engine (`A8R1`) plus a small 6502 client,
 bundled into an `.MPE` package that the firmware loads like its own VMs.
 
-> **Status (Dec 2026):** milestone 1 reached — the hello engine runs on real hardware
-> (Atari 800XL + A8PicoCart, firmware 1.6.56) and exchanges data with the Atari client.
-> The Z80/CP/M part is next.
+> **Status (Dec 2026):** CP/M 2.2 runs on real hardware (Atari 800XL + A8PicoCart, firmware
+> 1.6.56) with an 80x24 terminal and a writable drive stored on the cartridge.
 
 > **Unofficial.** This project is not affiliated with or endorsed by Mean Hamster Software or
 > the A8PicoCart authors. The interface was reconstructed for interoperability only; this
@@ -47,7 +46,7 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
 
 ### CP/M package
 
-`build/A8CPM.MPE` boots CP/M 2.2 (64K) on the RP2040. It has an 80x24 terminal and two drives:
+`build/A8CPM.MPE` boots CP/M 2.2 (64K) on the RP2040. It has an 80x24 terminal and three drives:
 
 - **A:** read-only disk in the cartridge with the Digital Research tools, `SPEED.COM` (measures the
   emulation speed) and all files from `disk/`. Writing to it gives "Bad Sector".
@@ -55,6 +54,12 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
   each, created when needed). Changes are saved whenever the CP/M prompt appears or a program waits
   for a key, so switch off at the prompt. To back up the disk, copy the folder `/CPM/B`. If the
   firmware does not offer file services, B: is a 16 KB RAM disk instead.
+- **C:** read-only view of the normal files in the cartridge folder `/CPM/C`, for exchanging files
+  with other computers. Put files there and copy them with `PIP B:=C:NAME.EXT` (binary files:
+  `[O]` at the end). `EXPORT B:NAME.EXT` copies files from CP/M into this folder; wildcards are
+  allowed and existing files are replaced. Only files with 8.3 names are visible, at most 128 files
+  and 8 MB per folder. `CD` shows the subfolders, `CD NAME` lets C: show one of them (`CD ..` one
+  up, `CD /` back to `/CPM/C`); `EXPORT` writes to the selected folder. The folder is read again after every return to the CP/M prompt.
 
 The terminal understands the ADM-3A control codes and the common VT52 escape sequences (list in
 `engine/cpm.c`), so install programs for "ADM-3A" or "VT52". A red border means that the engine does
@@ -102,8 +107,9 @@ and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view i
 engine/     cpm.c, cartfile.c, z80.c, hello.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
 tests/      z80_unit.c, z80_com.c                host tests for the Z80 core
 client/     cpm.s, client.s (hello), client.cfg  Atari side (ca65), 8 KB cartridge images
-tools/      a8pack.py, mkdisk.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
+tools/      a8pack.py, asm80.py, mkdisk.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
 disk/       files that are added to drive A:
+cpm/        export.asm, cd.asm                   CP/M programs (8080 assembler)
 docs/       SUMMARY.md
 .vscode/    build/check/sim tasks
 ```
@@ -111,9 +117,9 @@ docs/       SUMMARY.md
 ## Roadmap
 
 1. ✔ Package format, loader rules and protocol reconstructed; hello engine runs on hardware
-2. Z80 core in the engine (64 KB Z80 RAM in the 80 KB work RAM), time slices driven by the client
-3. CP/M BIOS: console via the 8 KB page (80×24 text or ready-made ANTIC bitmap), keyboard via arguments
-4. Disk images via the firmware's file mapping (`vm->open_map`)
+2. ✔ Z80 core in the engine (64 KB Z80 RAM in the 80 KB work RAM), time slices driven by the client
+3. ✔ CP/M BIOS: console via the 8 KB page (80×24 as a ready-made ANTIC bitmap), keyboard via arguments
+4. ✔ Writable drive B: and the file exchange folder (drive C:) via the firmware's file services
 5. Optionally: an open-source host implementation for the stock (open) A8PicoCart firmware
 
 ## License

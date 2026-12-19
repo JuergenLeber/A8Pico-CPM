@@ -41,7 +41,8 @@ class SimFS:
                          0x100228F4: self.f_lseek, 0x1002238C: self.f_read, 0x10022554: self.f_write,
                          0x10022EA0: self.f_mkdir, 0x10024144: self.replace_begin,
                          0x10024204: self.f_sync, 0x10024264: self.replace_end,
-                         0x1001DBEC: self.nothing}.items():
+                         0x10022A90: self.f_opendir, 0x10022B48: self.f_readdir,
+                         0x10022B14: self.f_close, 0x1001DBEC: self.nothing}.items():
             uc.hook_add(UC_HOOK_CODE, self.hook, fn, begin=addr, end=addr)
 
     def hook(self, uc, addr, size, fn):
@@ -52,6 +53,14 @@ class SimFS:
     def string(self, a):
         return bytes(self.uc.mem_read(a, 256)).split(b'\0')[0].decode()
 
+    def find(self, path):
+        """stored spelling of a path (FAT ignores upper/lower case)"""
+        for p in (*self.files, *self.dirs):
+            if p.upper() == path.upper():
+                return p
+        head, _, name = path.rpartition('/')
+        return self.find(head) + '/' + name if head else path
+
     def put32(self, a, v):
         self.uc.mem_write(a, struct.pack('<I', v))
 
@@ -59,7 +68,7 @@ class SimFS:
     f_mount = nothing
 
     def f_open(self, fil, path, mode, _):
-        path = self.string(path)
+        path = self.find(self.string(path))
         if path not in self.files:
             return NO_FILE if (path.rpartition('/')[0] or '/') in self.dirs else NO_PATH
         assert mode == 1, f"f_open mode {mode} not simulated"
@@ -97,8 +106,23 @@ class SimFS:
 
     def f_sync(self, *_): return OK
 
+    def f_opendir(self, d, path, *_):
+        path = self.find(self.string(path))
+        if path not in self.dirs:
+            return NO_PATH
+        inside = lambda p: p != '/' and (p.rpartition('/')[0] or '/') == path
+        self.open[d] = [(p.rpartition('/')[2], len(self.files.get(p, b'')), p in self.dirs)
+                        for p in sorted((*self.files, *self.dirs)) if inside(p)]
+        return OK
+
+    def f_readdir(self, d, info, *_):
+        name, size, is_dir = self.open[d].pop(0) if self.open[d] else ('', 0, False)
+        self.uc.mem_write(info, struct.pack('<IHHB', size, 0, 0, 0x10 if is_dir else 0x20))
+        self.uc.mem_write(info + 0x16, name.encode() + b'\0')
+        return OK
+
     def f_mkdir(self, path, *_):
-        path = self.string(path)
+        path = self.find(self.string(path))
         if path in self.dirs:
             return EXIST
         self.dirs.add(path)
@@ -108,7 +132,7 @@ class SimFS:
         return OK
 
     def replace_begin(self, state, fil, path, may_replace):
-        path = self.string(path)
+        path = self.find(self.string(path))
         if (path.rpartition('/')[0] or '/') not in self.dirs:
             return NO_PATH
         if path in self.files and not may_replace:

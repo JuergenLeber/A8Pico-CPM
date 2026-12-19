@@ -60,7 +60,12 @@ CPMURL  = https://raw.githubusercontent.com/udo-munk/z80pack/master/cpmsim
 CPMDIR  = $(B)/cpm22
 CPMSUM_cpm.bin     = f347038cca279081054a7cbb218af2a7618da4ddaa43c7e578838143314b0c5b
 CPMSUM_cpm22-1.dsk = 86ac7cb1bdd6bac05fe6299b50f94cb26a047022ce00135fbecf7bbc5d3303d2
-DISKFILES = $(wildcard disk/*)
+DISKFILES = $(wildcard disk/*) $(B)/EXPORT.COM $(B)/CD.COM
+
+$(B)/EXPORT.COM: cpm/export.asm
+$(B)/CD.COM: cpm/cd.asm
+$(B)/EXPORT.COM $(B)/CD.COM: tools/asm80.py | $(B)
+	$(PY) tools/asm80.py $(filter %.asm,$^) $@
 
 $(CPMDIR)/cpm.bin: CPMPATH = srccpm2/cpm.bin
 $(CPMDIR)/cpm22-1.dsk: CPMPATH = disks/library/cpm22-1.dsk
