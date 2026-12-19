@@ -4,10 +4,10 @@ sim_client.py — end-to-end simulation without hardware:
   6502 client (py65) <-> mock A8PicoCart bus <-> ARM engine (Unicorn, relocated)
 
   sim_client.py <firmware.uf2> <PACKAGE.MPE> [--mode vm|fb] [--keys N]
-  sim_client.py <firmware.uf2> <PACKAGE.MPE> --type "text\\n" [--expect "text"] [--select]
+  sim_client.py <firmware.uf2> <PACKAGE.MPE> --type "text\\n" [--expect "text"] [--png FILE]
       types the text on the simulated keyboard (after a start-up phase; \\p = pause), ends when
       everything has been typed and checks that the screen contains --expect.
-      --select presses SELECT once before typing.
+      --png saves the bitmap of an ANTIC mode F screen.
 
 Models the bus behaviour from firmware 1.6.39 (bus loop 0x10038164):
   vm: write $D5EF -> $D500=1 (busy), engine handler(cmd, args, page8k, page, 0),
@@ -15,7 +15,7 @@ Models the bus behaviour from firmware 1.6.39 (bus loop 0x10038164):
   fb: status/page -> cartridge window $A000 (page[0] is overwritten by the status)
 At the end it prints the Atari text screen (40x24).
 """
-import struct, sys
+import os, re, struct, sys, zlib
 sys.path.insert(0, __import__('os').path.dirname(__file__))
 import fwcheck as F
 from py65.devices.mpu6502 import MPU
@@ -82,6 +82,26 @@ for base, row in ((0, "lj;\0\0k+*o\0pu\ni-=v\0c\0\0bxz4\x0036\x1b521, .n\0m/\0r\
             KEYS.setdefault(ch, base | code)
 for ch in 'abcdefghijklmnopqrstuvwxyz':      # CTRL + letter = \x01..\x1a (if no own key)
     KEYS.setdefault(chr(ord(ch) & 0x1F), 0x80 | KEYS[ch])
+
+
+def bitmap_text(lines, png=None):
+    """recognises the 4x8 characters of engine/font.h in a 320x192 bitmap"""
+    if len(lines) != 192:
+        sys.exit(f"display list has {len(lines)} mode F lines instead of 192")
+    if png:
+        raw = b''.join(b'\0' + bytes(l) for l in lines)
+        chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+        open(png, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>2I5B', 320, 192, 1, 0, 0, 0, 0))
+                              + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'engine', 'font.h')).read()
+    glyphs = {}
+    for i, g in enumerate(re.findall(r'"([0-7]{7})"', src)):
+        cell = tuple(int(d) << 1 for d in g) + (0,)
+        assert cell not in glyphs, f"characters {glyphs[cell]!r} and {chr(32 + i)!r} look the same"
+        glyphs[cell] = chr(32 + i)
+    glyphs.update({tuple(v ^ 15 for v in k): c for k, c in list(glyphs.items())})      # inverse
+    return ["".join(glyphs.get(tuple(lines[r * 8 + y][x // 2] >> (0 if x & 1 else 4) & 15 for y in range(8)), '\u00bf')
+                    for x in range(80)) for r in range(24)]
 
 
 def main():
@@ -179,9 +199,6 @@ def main():
             state['kb'] = KEYS[ch]
         return state['kb']
 
-    def rd_consol(addr):
-        return 5 if '--select' in sys.argv and 60 <= state['frame'] < 65 else 7
-
     def rd_skstat(addr):
         if text is not None:
             return 0xFF if typed() is None else 0xFB
@@ -195,7 +212,6 @@ def main():
     mem.subscribe_to_write(range(0xD500, 0xD600), wr_d5)
     mem.subscribe_to_read([0xD20F], rd_skstat)
     mem.subscribe_to_read([0xD209], rd_kbcode)
-    mem.subscribe_to_read([0xD01F], rd_consol)
 
     # cartridge start: like the OS, jump via $BFFA
     mpu.pc = cart[0x1FFA] | (cart[0x1FFB] << 8)
@@ -227,11 +243,24 @@ def main():
         if state['responses'] > keys and 'done_at' not in state:
             state['done_at'] = mpu.processorCycles + 600000
 
-    # render screen: address from the LMS instruction of the display list
-    dl = mem[0xD402] | mem[0xD403] << 8
-    while mem[dl] & 0x4F != 0x42:
-        dl += 1
-    scr = mem[dl + 1] | mem[dl + 2] << 8
+    # walk the display list like ANTIC: address and mode of every mode line
+    lines = []
+    dl, scr = mem[0xD402] | mem[0xD403] << 8, 0
+    while mem[dl] != 0x41 and len(lines) < 240:
+        op = mem[dl]
+        dl = dl & 0xFC00 | dl + 1 & 0x3FF
+        if op & 0x0F < 2:
+            continue
+        if op & 0x40:
+            scr = mem[dl] | mem[dl + 1] << 8
+            dl += 2
+        lines.append((op & 0x0F, scr))
+        scr = scr & 0xF000 | scr + 40 & 0xFFF       # the address counter wraps at 4 KB
+    if lines[0][0] == 15:
+        rows = bitmap_text([[mem[a + x] for x in range(40)] for _, a in lines], opt('--png'))
+    else:
+        rows = None
+    scr = lines[0][1]
     def i2a(c):
         c &= 0x7F
         if c < 0x40: return chr(c + 0x20)
@@ -244,11 +273,12 @@ def main():
         bad = [(hex(c), s) for c, s in log if s not in (0, 2)]
         print(f"{state['frame']} frames, {len(log)} commands, {n2} with a new screen, errors: {bad or 'none'}, "
               f"screen at ${scr:04X} (speed figures are not real: simulated timer)")
-    rows = ["".join(i2a(mem[scr + r * 40 + x]) for x in range(40)) for r in range(24)]
-    print("+" + "-" * 40 + "+")
+    if rows is None:
+        rows = ["".join(i2a(mem[scr + r * 40 + x]) for x in range(40)) for r in range(24)]
+    print("+" + "-" * len(rows[0]) + "+")
     for r in rows:
         print("|" + r + "|")
-    print("+" + "-" * 40 + "+")
+    print("+" + "-" * len(rows[0]) + "+")
     if expect is not None and not any(expect in r for r in rows):
         sys.exit(f"expected text not on the screen: {expect!r}")
 

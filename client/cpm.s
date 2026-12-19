@@ -1,15 +1,13 @@
 ; cpm.s — Atari client for the CP/M engine (engine/cpm.c), ca65
 ;
 ; Runs from RAM at $2000 with the OS switched off. Once per frame it sends
-; $30 RUN with the current key. The engine renders the screen as 40x24 ANTIC
-; mode 2 codes into the 8 KB page, which ANTIC displays straight from $A000.
+; $30 RUN with the current key. The engine renders 80x24 characters as an ANTIC
+; mode F bitmap (320x192) into the 8 KB page, which ANTIC displays from $A000.
 ;
 ; There are two pages. The engine fills them in turn and $D501 tells which one is
 ; new, but the window only changes when the client writes to $D500+bank. This
 ; happens in the vertical blank, so a page is never visible while it changes.
 ;
-; SELECT switches between this direct display (black border) and a RAM copy made
-; by the CPU (blue border), in case ANTIC cannot read the window cleanly.
 ; Red border: the engine does not answer or returned an error.
 
         .setcpu "6502"
@@ -18,7 +16,6 @@
 COLPF1  = $D017
 COLPF2  = $D018
 COLBK   = $D01A
-CONSOL  = $D01F
 KBCODE  = $D209
 IRQEN   = $D20E
 SKCTL   = $D20F
@@ -27,7 +24,6 @@ PORTB   = $D301
 DMACTL  = $D400
 DLISTL  = $D402
 DLISTH  = $D403
-CHBASE  = $D409
 NMIEN   = $D40E
 NMIRES  = $D40F
 
@@ -41,8 +37,6 @@ CMD_RUN   = $30
 CMD_RESET = $31
 
 DLIST   = $7000
-SCREEN  = $7400                 ; copy mode: 40x24
-FONT    = $7800
 
 REPEAT_DELAY = 24               ; frames
 REPEAT_RATE  = 3
@@ -54,8 +48,6 @@ keyseq  = $83                   ; +1 per key
 lastkb  = $84                   ; KBCODE of the key held down
 held    = $85                   ; 0 = no key down, else frames until repeat
 caps    = $86                   ; $00 / $FF
-copy    = $87                   ; 0 = direct display, 1 = RAM copy
-lastsel = $88
 
 ; =====================================================================
         .segment "BOOT"
@@ -81,13 +73,6 @@ main:   sei
         sta NMIEN
         sta DMACTL
         sta IRQEN
-        ldx #0
-@font:  .repeat 4, I            ; character set from the OS ROM
-        lda $E000 + I*256,x
-        sta FONT + I*256,x
-        .endrepeat
-        inx
-        bne @font
         lda PORTB               ; OS ROM off, BASIC off
         and #$FE
         ora #$02
@@ -103,17 +88,34 @@ main:   sei
         lda #3
         sta SKCTL
 
+        ; display list: 24 blank lines, 102 lines from $A000, 90 lines from $B000
         ldx #dl_end - dl_tpl - 1
 @dl:    lda dl_tpl,x
         sta DLIST,x
         dex
         bpl @dl
+        lda #$0F
+        ldx #101
+@l1:    sta DLIST+5,x
+        dex
+        bne @l1
+        ldx #89
+@l2:    sta DLIST+5+101+3,x
+        dex
+        bne @l2
+        ldx #5
+@l3:    lda dl_tail,x
+        cpx #3
+        bcs @t2
+        sta DLIST+6+101,x
+        bcc @tn
+@t2:    sta DLIST+6+101+89,x
+@tn:    dex
+        bpl @l3
         lda #<DLIST
         sta DLISTL
         lda #>DLIST
         sta DLISTH
-        lda #>FONT
-        sta CHBASE
         lda #$0E
         sta COLPF1
         lda #$00
@@ -141,7 +143,6 @@ main:   sei
 
 loop:   jsr wait_vbi
         jsr show_page
-        jsr scan_select
         jsr scan_key
         lda #CMD_RUN
         jsr send
@@ -177,59 +178,23 @@ send:   ldx key
         bne @frame
         lda #$FF                ; timeout
 @done:  sta status
-        ldx copy
+        ldx #$00                ; black border, red = error
         cmp #0
         beq @col
         cmp #2
         beq @col
-        ldx #2
-@col:   lda border,x
-        sta COLBK
+        ldx #$34
+@col:   stx COLBK
         rts
 
-border: .byte $00, $84, $34
-
 ; ---------------------------------------------------------------------
-; after a reply with a new screen: switch the window to it; copy mode: copy it
+; after a reply with a new screen: switch the window to it
 show_page:
         lda status
         cmp #2
         bne @x
         ldx D5BANK
         sta D5STAT,x
-        lda copy
-        bne copy_now
-@x:     rts
-; 1024 bytes of the visible page -> SCREEN
-copy_now:
-        ldx #0
-@c:     .repeat 4, I
-        lda CARTWIN + I*256,x
-        sta SCREEN + I*256,x
-        .endrepeat
-        inx
-        bne @c
-        rts
-
-; SELECT toggles the display mode
-scan_select:
-        lda CONSOL
-        and #$02
-        cmp lastsel
-        beq @x
-        sta lastsel
-        cmp #0
-        bne @x                  ; released
-        lda copy
-        eor #1
-        sta copy
-        beq @direct
-        jsr copy_now
-        lda #>SCREEN
-        bne @set
-@direct:
-        lda #>CARTWIN
-@set:   sta DLIST + (dl_lms - dl_tpl) + 1
 @x:     rts
 
 ; ---------------------------------------------------------------------
@@ -320,14 +285,14 @@ keys_shift:
 keys_end:
         .assert keys_end - keys_shift = 64, error, "shift table size"
 
-dl_tpl: .byte $70,$70,$70, $42
-dl_lms: .word CARTWIN
-        .repeat 23
-        .byte $02
-        .endrepeat
+dl_tpl: .byte $70,$70,$70, $4F
+        .word CARTWIN
+dl_end:
+dl_tail:
+        .byte $4F
+        .word CARTWIN + $1000
         .byte $41
         .word DLIST
-dl_end:
 
 ; =====================================================================
         .segment "VECTORS"

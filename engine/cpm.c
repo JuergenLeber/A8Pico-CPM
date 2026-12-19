@@ -1,11 +1,13 @@
 /*
- * cpm.c — A8R1 engine: CP/M 2.2 on the Z80 core, BIOS and a 40x24 terminal
+ * cpm.c — A8R1 engine: CP/M 2.2 on the Z80 core, BIOS and an 80x24 terminal
  *
  * Commands from the Atari client ($D5EF):
  *   $31 RESET  cold start; always replies with a screen (status 2)
  *   $30 RUN    one time slice. args[0] = ASCII key, args[1] = key sequence number
  *              (a key is new if the number differs from the last one)
- * Return: 2 = new screen in the 8 KB page (960 bytes ANTIC mode 2 codes),
+ * Return: 2 = new screen in the 8 KB page: ANTIC mode F bitmap, 192 lines of 40 bytes.
+ *             ANTIC cannot cross a 4 KB boundary within a line, so lines 102-191 start
+ *             at offset 1000h (16 unused bytes before it),
  *         0 = screen unchanged. The firmware changes banks only on status 2; the client
  *         then has to select the new bank ($D501) by writing to $D500+bank.
  *
@@ -17,6 +19,7 @@
  */
 #include "a8mpe_abi.h"
 #include "z80.h"
+#include "font.h"
 
 #define ST_SAME     0x00
 #define ST_OK       0x02
@@ -53,12 +56,14 @@ enum { F_BOOT, F_WBOOT, F_CONST, F_CONIN, F_CONOUT, F_LIST, F_PUNCH, F_READER, F
 
 extern const uint8_t cpm_sys[], disk_a[], disk_a_end[];     /* blobs.s */
 
-#define COLS 40
+#define COLS 80
 #define ROWS 24
 
 static z80_t    g_z;
-static uint8_t  g_scr[ROWS * COLS];         /* ASCII */
-static uint8_t  g_cx, g_cy, g_dirty;
+static uint8_t  g_scr[ROWS * COLS];         /* ASCII, bit 7 = inverse */
+static uint8_t  g_cx, g_cy, g_dirty;        /* g_cx == COLS: wrap before the next character */
+static uint8_t  g_inv, g_esc, g_row;        /* inverse mode, escape state, row of ESC Y */
+static uint8_t  g_font[128 * 8];            /* rows as low nibbles, in RAM for speed */
 static uint8_t  g_keys[32], g_kin, g_kout, g_kseq;
 static uint8_t  g_wait;                     /* CONIN without a key: end the slice */
 static uint8_t  g_bench;                    /* 1 = start requested, 2 = report requested */
@@ -84,9 +89,20 @@ static uint32_t udiv(uint32_t n, uint32_t d)
 }
 
 /* ---------------------------------------------------------------- terminal */
+/* ADM-3A control codes plus the VT52 escape sequences that do not conflict:
+ *   ^H left  ^J down  ^K up  ^L right  ^^ home  ^Z clear
+ *   ESC = r c, ESC Y r c   cursor to row r, column c (both + 20h)
+ *   ESC A/B/C/D  up/down/right/left   ESC H home   ESC E clear   ESC I up, scrolls
+ *   ESC J / K    clear to end of screen / line      ESC p / q     inverse on / off
+ */
+static void blank(uint32_t from, uint32_t to)
+{
+    while (from < to) g_scr[from++] = ' ';
+}
+
 static void scr_clear(void)
 {
-    for (uint32_t i = 0; i < sizeof g_scr; i++) g_scr[i] = ' ';
+    blank(0, sizeof g_scr);
     g_cx = g_cy = 0;
 }
 
@@ -94,23 +110,67 @@ static void line_feed(void)
 {
     if (g_cy < ROWS - 1) { g_cy++; return; }
     for (uint32_t i = 0; i < (ROWS - 1) * COLS; i++) g_scr[i] = g_scr[i + COLS];
-    for (uint32_t i = (ROWS - 1) * COLS; i < ROWS * COLS; i++) g_scr[i] = ' ';
+    blank((ROWS - 1) * COLS, ROWS * COLS);
+}
+
+static void line_up_scroll(void)
+{
+    if (g_cy) { g_cy--; return; }
+    for (uint32_t i = ROWS * COLS; i-- > COLS;) g_scr[i] = g_scr[i - COLS];
+    blank(0, COLS);
+}
+
+static void escape(uint32_t c)
+{
+    uint32_t pos = g_cy * COLS + (g_cx < COLS ? g_cx : COLS - 1);
+    if (g_esc == 2) {                           /* row */
+        g_row = (uint8_t)(c - 0x20);
+        g_esc = 3;
+        return;
+    }
+    if (g_esc == 3) {                           /* column */
+        c -= 0x20;
+        if (g_row < ROWS) g_cy = g_row;
+        if (c < COLS) g_cx = (uint8_t)c;
+        g_esc = 0;
+        return;
+    }
+    g_esc = 0;
+    switch (c) {
+    case '=': case 'Y': g_esc = 2; break;
+    case 'A': if (g_cy) g_cy--; break;
+    case 'B': if (g_cy < ROWS - 1) g_cy++; break;
+    case 'C': if (g_cx < COLS - 1) g_cx++; break;
+    case 'D': if (g_cx) g_cx--; break;
+    case 'E': scr_clear(); break;
+    case 'H': g_cx = g_cy = 0; break;
+    case 'I': line_up_scroll(); break;
+    case 'J': blank(pos, ROWS * COLS); break;
+    case 'K': blank(pos, (g_cy + 1u) * COLS); break;
+    case 'p': g_inv = 0x80; break;
+    case 'q': g_inv = 0; break;
+    }
 }
 
 static void con_out(uint32_t c)
 {
     c &= 0x7F;
     g_dirty = 1;
+    if (g_esc) { escape(c); return; }
     switch (c) {
     case 0x08: if (g_cx) g_cx--; return;
     case 0x09: do con_out(' '); while (g_cx & 7); return;
     case 0x0A: line_feed(); return;
-    case 0x0C: scr_clear(); return;
+    case 0x0B: if (g_cy) g_cy--; return;
+    case 0x0C: if (g_cx < COLS - 1) g_cx++; return;
     case 0x0D: g_cx = 0; return;
+    case 0x1A: scr_clear(); return;
+    case 0x1B: g_esc = 1; return;
+    case 0x1E: g_cx = g_cy = 0; return;
     }
     if (c < 0x20 || c == 0x7F) return;
-    g_scr[g_cy * COLS + g_cx] = (uint8_t)c;
-    if (++g_cx == COLS) { g_cx = 0; line_feed(); }
+    if (g_cx == COLS) { g_cx = 0; line_feed(); }
+    g_scr[g_cy * COLS + g_cx++] = (uint8_t)(c | g_inv);
 }
 
 static void con_str(const char *s) { while (*s) con_out((uint8_t)*s++); }
@@ -122,13 +182,30 @@ static void con_dec(uint32_t v)
     con_out('0' + v - q * 10);
 }
 
+static void font_init(void)
+{
+    for (uint32_t i = 0; i < sizeof g_font; i++) g_font[i] = 0;
+    for (uint32_t c = 0; c < 95; c++)
+        for (uint32_t y = 0; y < 7; y++)
+            g_font[(c + 32) * 8 + y] = (uint8_t)((font_rows[c * 7 + y] - '0') << 1);
+}
+
 static void render(uint8_t *p)
 {
-    for (uint32_t i = 0; i < sizeof g_scr; i++) {
-        uint32_t c = g_scr[i];
-        p[i] = (uint8_t)(c < 0x60 ? c - 0x20 : c);      /* ASCII -> ANTIC code */
+    uint32_t cursor = g_cy * COLS + (g_cx < COLS ? g_cx : COLS - 1);
+    g_scr[cursor] ^= 0x80;
+    for (uint32_t line = 0; line < ROWS * 8; line++) {
+        const uint8_t *s = g_scr + (line >> 3) * COLS, *f = g_font + (line & 7);
+        if (line == 102)                        /* continue at the 4 KB boundary */
+            for (uint32_t i = 0; i < 16; i++) *p++ = 0;
+        for (uint32_t i = 0; i < COLS / 2; i++, s += 2) {
+            uint32_t a = s[0], b = s[1];
+            uint32_t v = (uint32_t)f[(a & 0x7F) * 8] << 4 | f[(b & 0x7F) * 8];
+            if ((a | b) & 0x80) v ^= (a & 0x80 ? 0xF0 : 0) | (b & 0x80 ? 0x0F : 0);
+            *p++ = (uint8_t)v;
+        }
     }
-    p[g_cy * COLS + g_cx] ^= 0x80;                      /* cursor */
+    g_scr[cursor] ^= 0x80;
 }
 
 /* ---------------------------------------------------------------- disks */
@@ -287,6 +364,8 @@ static void cold_start(uint8_t *mem)
     for (uint32_t i = 0; i < RAMDISK; i++) mem[0x10000 + i] = 0xE5;     /* empty directory */
     g_kin = g_kout = g_kseq = g_bench = 0;
     g_bt = g_bus = g_bstart = 0;
+    g_inv = g_esc = 0;
+    font_init();
     scr_clear();
     con_str("A8PICO-CPM  64K CP/M 2.2\r\nA: ROM disk  B: 16K RAM disk\r\n");
     boot(mem);

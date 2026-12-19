@@ -47,14 +47,15 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
 
 ### CP/M package
 
-`build/A8CPM.MPE` boots CP/M 2.2 (64K) on the RP2040. So far it has a 40x24 terminal and two drives:
+`build/A8CPM.MPE` boots CP/M 2.2 (64K) on the RP2040. It has an 80x24 terminal and two drives:
 
 - **A:** read-only disk in the cartridge with the Digital Research tools, `SPEED.COM` (measures the
   emulation speed) and all files from `disk/`. Writing to it gives "Bad Sector".
 - **B:** 16 KB RAM disk, empty after every start
 
-SELECT switches between direct display from the cartridge window (black border) and a copy in Atari
-RAM (blue border). A red border means that the engine does not answer.
+The terminal understands the ADM-3A control codes and the common VT52 escape sequences (list in
+`engine/cpm.c`), so install programs for "ADM-3A" or "VT52". A red border means that the engine does
+not answer.
 
 The build downloads CP/M 2.2 (Digital Research) from the z80pack project. It is not part of this
 repository and not covered by its license.
