@@ -67,7 +67,16 @@ Apple clang ships without `ld.lld`, so use LLVM from Homebrew. The toolchain has
 
 All checksums are plain **CRC32 (zlib)**.
 
-**A8P1 (package, `.MPE`):** header 0x80 (magic, version 1, file size, `crc32(file[0x80:])`, header size, entry count, entry size 0x80); fields +0x1C…+0x2C = mode (**VM packages: `1, 0, 0xFFFFFFFF, 0, 2`** like GGVM/Tritari); +0x30 header CRC (field = 0); +0x40 ID; +0x58 menu title. Directory entries of 0x80 bytes: name[64], flags, size, offset, size, CRC32. Contents: `client.bin` (8 KB) + `engine.a8r`.
+**A8P1 (package, `.MPE`):** header 0x80 (magic, version 1, file size, `crc32(file[0x80:])`, header size, entry count, entry size 0x80); fields +0x1C…+0x2C see below (**VM packages: `1, 0, 0xFFFFFFFF, 0, 2`** like GGVM/Tritari); +0x30 header CRC (field = 0); +0x40 ID; +0x58 menu title. Directory entries of 0x80 bytes: name[64], flags, size, offset, size, CRC32. Contents: `client.bin` (8 KB) + `engine.a8r`, optionally `resources.bin`.
+
+| Field | Meaning (from the 1.6.56 header parser `0x1000F798`) |
+|---|---|
+| +0x1C, +0x20, +0x24 | directory index of engine, client and resources (`0xFFFFFFFF` = no resources). All different and below the entry count (1–16) |
+| +0x28 | flags, copied to `desc+0x08`: bit 0 = Doom model, bit 4 = bus interface `desc+0xA8` (only as `0x11` with profile 1). Bits 1–3 are open |
+| +0x2C | profile 0–2, copied to `desc+0x0C` |
+| +0x34 | 0 or the 4-character name of a package needed in `/SYS` (likely) |
+
+Resources do not depend on the profile: `1, 0, 2, 0, 2` (VM package with `resources.bin`) passes the header checks, but has not been tried on hardware. The engine reads them with `desc+0x18`, their size is in `desc+0x14`. The CP/M developer kit of the MPE developer uses `1, 0, 2, 0, 1`.
 
 **A8R1 (engine):** header 0x200 | code image | section init data (each rounded up to 4 bytes) | relocations (8 bytes each).
 - +0x18 entry, +0x1C command handler **or** +0x20 init (exactly one of them ≠ 0), +0x30 flags = 0 (VM model), +0x34 header CRC, +0x0C CRC32 over `file[0x200:]`
@@ -137,12 +146,12 @@ Own files can be read and written with absolute paths (`/SYS` and some system fi
 |---|---|
 | Hearts instead of text | zero bytes — the data doesn't arrive at that address |
 | `$A000` lines show client code (`` `xX"…``) or only every second update is visible | the client does not select the bank from `$D501` |
-| Status 89 | handler got no page → wrong runtime mode; check A8P1 fields +0x24/+0x2C |
+| Status 89 | handler got no page → wrong profile; check A8P1 field +0x2C |
 | Command has no effect | number is intercepted by the firmware (`$12–$15`) |
 
 ## 7. Open questions
 
-- Exact meaning of A8P1 +0x24 (0xFFFFFFFF) and of runtime modes 0/1/2 (`0x2003C664`)
+- Exact differences between the profiles 0/1/2 (A8P1 +0x2C, in RAM at `0x2003C664`) and A8P1 flag bits 1–3
 - The 1 KB buffer at `$D580` (`desc+0x60`): who fills it, and can the engine write it directly? (candidate for an extra 8 × 128 bytes)
 - 5th handler argument
 - Remaining functions of the services table (`0x38`–`0x74`)

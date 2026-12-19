@@ -45,19 +45,33 @@ typedef struct {
     uint32_t file_size;    /* total file size                           [confirmed] */
     uint32_t crc32;        /* CRC32 (zlib) over file[0x80..end]         [confirmed] */
     uint32_t hdr_size;     /* 0x80                                      [confirmed] */
-    uint32_t n_entries;    /* 3 in DOOM.MPE                             [confirmed] */
+    uint32_t n_entries;    /* 1..16, 3 in DOOM.MPE                      [confirmed] */
     uint32_t entry_size;   /* 0x80                                      [confirmed] */
-    uint32_t unk1c;        /* 1 in all packages                         [open] */
-    uint32_t unk20;        /* 0 in all packages                         [open] */
-    uint32_t unk24;        /* Doom 2, VM packages 0xFFFFFFFF; the loader uses it to
-                              derive the runtime mode (0x2003C690)  [likely] */
-    uint32_t unk28;        /* Doom 0x11, VM 0                           [open] */
-    uint32_t unk2c;        /* Doom 1, VM 2 (= desc->profile?)           [likely] */
+    uint32_t engine_idx;   /* 0x1c directory index of the engine: 1     [confirmed] */
+    uint32_t client_idx;   /* 0x20 directory index of client.bin: 0     [confirmed] */
+    uint32_t res_idx;      /* 0x24 directory index of resources.bin, 0xFFFFFFFF = none
+                              (Doom 2, VM packages none)                [confirmed] */
+    uint32_t flags;        /* 0x28 A8P1_F_*, Doom 0x11, VM 0; copied to desc+0x08 [confirmed] */
+    uint32_t profile;      /* 0x2c 0..2, copied to desc->profile: Doom 1, VM 2 [confirmed] */
     uint32_t hdr_crc32;    /* CRC32 over the 0x80 header with this field = 0 [confirmed] */
-    uint32_t zero34[3];
-    char     id[24];       /* "DOOM"; see "Put %.4s.MPE in SYS"         [likely] */
+    char     sys_pkg[4];   /* 0x34 0 or 4 characters A-Z/0-9: name of a package needed in
+                              /SYS ("Put %.4s.MPE in SYS")              [likely] */
+    uint32_t sys_arg[2];   /* 0x38 must be 0 if sys_pkg is 0; meaning   [open] */
+    char     id[24];       /* "DOOM"                                    [likely] */
     char     title[40];    /* "Doom" (menu title)                       [likely] */
 } a8p1_header_t;
+/* Checks of the header parser (1.6.56: 0x1000F798):                [confirmed]
+ *   - the three indices are < n_entries (res_idx may be 0xFFFFFFFF) and all different
+ *   - flags has no bits above 4, profile <= 2
+ *   - bit 0 needs profile 1 or 2, bit 1 needs profile 0; not both
+ *   - bit 2 needs resources and excludes bits 0, 1, 4; bit 3 only together with bit 2
+ *   - bit 4 only as 0x11 with profile 1
+ *   - bits 2 and 4 need sys_pkg = 0
+ * Resources are not tied to a profile: 1, 0, 2, 0, 2 (VM package with resources.bin)
+ * passes these checks, but has not been tried on hardware. */
+#define A8P1_NO_RES   0xFFFFFFFFu
+#define A8P1_F_DOOM   0x01     /* must match bit 0 of the A8R1 flags   [likely] */
+#define A8P1_F_BUS_IF 0x10     /* desc->bus is set                     [confirmed] */
 
 typedef struct {
     char     name[64];     /* "client.bin", "engine.a8r", "resources.bin" [confirmed] */
@@ -154,7 +168,7 @@ typedef struct { uint32_t base, size; } a8_region_t;
 typedef struct {
     uint32_t version;          /* 0x00 = 1                     (checked)    */
     uint32_t size;             /* 0x04 >= 0xAC                 (checked)    */
-    uint32_t unk08;
+    uint32_t flags;            /* 0x08 = flags of the A8P1 header         [confirmed] */
     uint32_t profile;          /* 0x0c 1 = Doom-style package (bus interface, resources),
                                        2 = VM package (GGVM, Tritari: VM interface +0x78).
                                        Each engine checks for its profile.       [confirmed] */
@@ -199,7 +213,7 @@ typedef struct {
     uint32_t unka0;
     const struct a8_services *svc; /* 0xa4 services table (files), see below. NOT used by
                                       any of the engines Doom/GGVM/Tritari [confirmed] */
-    const struct a8_bus_if  *bus;  /* 0xa8 only if a package flag is set;
+    const struct a8_bus_if  *bus;  /* 0xa8 only with A8P1_F_BUS_IF;
                                       Doom requires it          [confirmed] */
 } a8_launch_t;
 
@@ -293,9 +307,6 @@ typedef struct a8_vm_if {
     uint8_t *buf28;            /* 0x28 = 0x20026370                    [open] */
     void    *fn2c;             /* 0x2c resume(size, offset, crc) of the work file [likely] */
 } a8_vm_if_t;
-
-/* A8P1 header differences: Doom  +0x24=2,  +0x28=0x11, +0x2c=1
- *                          GGVM/Tritari +0x24=0xFFFFFFFF, +0x28=0, +0x2c=2 (= profile?) [likely] */
 
 /* ---------------------------------------------------------------- 1.6.56 vs. 1.6.39 */
 /* Package format, loader checks, command-handler call (r0..r3, [sp]) and the bus loop
