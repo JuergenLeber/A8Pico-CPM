@@ -4,6 +4,10 @@ sim_client.py — end-to-end simulation without hardware:
   6502 client (py65) <-> mock A8PicoCart bus <-> ARM engine (Unicorn, relocated)
 
   sim_client.py <firmware.uf2> <PACKAGE.MPE> [--mode vm|fb] [--keys N]
+  sim_client.py <firmware.uf2> <PACKAGE.MPE> --type "text\\n" [--expect "text"] [--select]
+      types the text on the simulated keyboard (after a start-up phase), ends when
+      everything has been typed and checks that the screen contains --expect.
+      --select presses SELECT once before typing.
 
 Models the bus behaviour from firmware 1.6.39 (bus loop 0x10038164):
   vm: write $D5EF -> $D500=1 (busy), engine handler(cmd, args, page8k, page, 0),
@@ -16,6 +20,7 @@ sys.path.insert(0, __import__('os').path.dirname(__file__))
 import fwcheck as F
 from py65.devices.mpu6502 import MPU
 from py65.memory import ObservableMemory
+from unicorn import UC_HOOK_MEM_READ
 from unicorn.arm_const import *
 
 
@@ -27,11 +32,19 @@ class Engine:
         self.uc.mem_write(F.ENGINE_BASE + 0x200, bytes(image))
         for b, d in secs:
             self.uc.mem_write(b, bytes(d))
-        self.uc.hook_add(F.UC_HOOK_CODE, lambda uc, a, s, _: uc.emu_stop() if a == F.STOP else None)
+        # emulation ends at the STOP address by itself ('until'); a hook on every
+        # instruction would make the Z80 slices very slow
+        self.time = 0
+        self.uc.hook_add(UC_HOOK_MEM_READ, self.timer, begin=F.TIMER + 0x28, end=F.TIMER + 0x2B)
         self.D5 = F.D5XX
         self.bank = 1                        # the firmware starts with bank 1
         self.uc.mem_write(F.DESC, F.make_desc())
         assert self.call(h[6], F.DESC) == 1, "a8_entry failed"
+
+    def timer(self, uc, access, addr, size, value, _):
+        """TIMERAWL: no real time here, every read advances it by 200 us."""
+        self.time += 200
+        uc.mem_write(F.TIMER + 0x28, struct.pack('<I', self.time & 0xFFFFFFFF))
 
     def call(self, fn, *a):
         uc = self.uc
@@ -42,7 +55,9 @@ class Engine:
             uc.reg_write(r, v)
         uc.reg_write(UC_ARM_REG_SP, sp)
         uc.reg_write(UC_ARM_REG_LR, F.STOP | 1)
-        uc.emu_start(F.ENGINE_BASE + 0x200 + fn, F.STOP, count=2_000_000)
+        uc.emu_start(F.ENGINE_BASE + 0x200 + fn, F.STOP, timeout=10_000_000)
+        if uc.reg_read(UC_ARM_REG_PC) & ~1 != F.STOP:
+            sys.exit(f"engine function {fn:#x} did not return")
         return uc.reg_read(UC_ARM_REG_R0) & 0xFF
 
     def command(self, cmd, args, d5):
@@ -57,11 +72,28 @@ class Engine:
                 bytes(self.uc.mem_read(p8k, 0x2000)))
 
 
+# KBCODE -> character without/with SHIFT (as on the Atari keyboard)
+KEYS = {}
+for base, row in ((0, "lj;\0\0k+*o\0pu\ni-=v\0c\0\0bxz4\x0036\x1b521, .n\0m/\0r\0ey\ttwq9\x0007\b8<>fhd\0\0gsa"),
+                  (0x40, "LJ:\0\0K\\^O\0PU\0I_|V\0C\0\0BXZ$\0#&\0%\"![\0]N\0M?\0R\0EY\0TWQ(\0)'\0@\0\0FHD\0\0GSA")):
+    assert len(row) == 64
+    for code, ch in enumerate(row):
+        if ch != '\0':
+            KEYS.setdefault(ch, base | code)
+KEYS['\x03'] = 0x80 | 0x12                 # CTRL-C
+
+
 def main():
     fw = F.load_fw(sys.argv[1])
     pkg = open(sys.argv[2], 'rb').read()
     mode = 'fb' if '--mode' in sys.argv and sys.argv[sys.argv.index('--mode') + 1] == 'fb' else 'vm'
     keys = int(sys.argv[sys.argv.index('--keys') + 1]) if '--keys' in sys.argv else 1
+    def opt(name):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+    text, expect = opt('--type'), opt('--expect')
+    if text is not None:
+        text = text.encode().decode('unicode_escape')
+    START, HOLD = 90, 6                     # frames: start-up phase, per key (half down, half up)
     # extract client + engine
     n = struct.unpack_from('<I', pkg, 0x14)[0]
     members = {}
@@ -75,15 +107,21 @@ def main():
     mem = ObservableMemory()
     mpu = MPU(memory=mem)
     client = members['client.bin']
-    cart = bytearray(client)                 # contents of the $A000 window
+    # The window shows one of the two 8 KB pages. Bank 0 holds client.bin at the start and
+    # stays selected until the client writes to $D500+bank; replies do not switch it.
+    pages = [bytearray(client), bytearray(0x2000)]
+    cart = pages[0]                          # fallback mode and start vector
     d5 = bytearray(256)
     args = bytearray(15)
     log = []
     state = {'key_until': 0, 'keys_left': keys, 'responses': 0, 'cart_buf': False,
-             'busmode': 1, 'bank': 1, 'buf60': bytes(1024)}
+             'busmode': 1, 'bank': 1, 'buf60': bytes(1024),
+             'frame': 0, 'kb': 0, 'window': 0}
 
     def rd_cart(addr):
-        return cart[addr - 0xA000]
+        if state['window'] is None:
+            return 0xFF                       # cartridge off ($D580-$D5DF written)
+        return pages[state['window']][addr - 0xA000]
 
     def rd_d5(addr):
         o = addr - 0xD500
@@ -97,6 +135,10 @@ def main():
         o = addr - 0xD500
         if 0xE0 <= o <= 0xEE:
             args[o - 0xE0] = val
+        elif o < 0x80 and mode == 'vm':
+            state['window'] = o & 1           # bank 1 = page 1, all others = page 0
+        elif o < 0xE0 or o > 0xEF:
+            state['window'] = None
         elif o == 0xEF and val:
             if val in (0x12, 0x13, 0x14, 0x15):      # firmware intercepts these
                 log.append((val, 'FW'))
@@ -109,11 +151,10 @@ def main():
             if mode == 'vm':
                 # firmware 1.6.56 as measured on hardware (19.12.2026):
                 # status 2 -> bus mode 2, $D501..$D5FF = page[1..] with [1] = bank,
-                # $A000 window = 8 KB page, $D580.. = buf60 (banked); bank ^= 1
+                # 8 KB page -> window bank [1], $D580.. = buf60 (banked); bank ^= 1
                 d5[:] = nd5
                 if st == 2:
-                    if state['busmode'] == 2:           # window only from the 2nd reply on (measured)
-                        cart[:] = p8k
+                    pages[state['bank']][:] = p8k
                     state['busmode'] = 2
                     d5[1:] = page[1:]
                     d5[1] = state['bank']
@@ -124,7 +165,25 @@ def main():
                 cart[:128] = page[:128]
                 cart[0] = st
 
+    def typed():
+        """character whose key is down in the current frame, or None"""
+        n = state['frame'] - START
+        if n < 0 or n // HOLD >= len(text) or n % HOLD >= HOLD // 2:
+            return None
+        return text[n // HOLD]
+
+    def rd_kbcode(addr):
+        ch = typed() if text is not None else None
+        if ch is not None:
+            state['kb'] = KEYS[ch]
+        return state['kb']
+
+    def rd_consol(addr):
+        return 5 if '--select' in sys.argv and 60 <= state['frame'] < 65 else 7
+
     def rd_skstat(addr):
+        if text is not None:
+            return 0xFF if typed() is None else 0xFB
         # key "pressed" for a while after every reply
         if state['keys_left'] and mpu.processorCycles < state['key_until']:
             return 0xFB
@@ -134,21 +193,28 @@ def main():
     mem.subscribe_to_read(range(0xD500, 0xD600), rd_d5)
     mem.subscribe_to_write(range(0xD500, 0xD600), wr_d5)
     mem.subscribe_to_read([0xD20F], rd_skstat)
+    mem.subscribe_to_read([0xD209], rd_kbcode)
+    mem.subscribe_to_read([0xD01F], rd_consol)
 
     # cartridge start: like the OS, jump via $BFFA
     mpu.pc = cart[0x1FFA] | (cart[0x1FFB] << 8)
     next_nmi = 30000
     last_resp = 0
-    for step in range(4_000_000):
+    for step in range(4_000_000 if text is None else 40_000_000):
         mpu.step()
+        if text is not None and state['frame'] > START + HOLD * len(text) + 5:
+            break
         if mpu.processorCycles >= next_nmi:
-            next_nmi += 29868                 # ~1 frame PAL
+            next_nmi += 29868                 # ~1 frame NTSC
+            state['frame'] += 1
             if mem[0xD40E] & 0x40 and mem[0xFFFA] | mem[0xFFFB]:
                 # NMI: push PC/P, jump via $FFFA
                 pc = mpu.pc
                 mpu.stPush(pc >> 8); mpu.stPush(pc & 0xFF); mpu.stPush(mpu.p & ~0x10)
                 mpu.p |= 0x04
                 mpu.pc = mem[0xFFFA] | (mem[0xFFFB] << 8)
+        if text is not None:
+            continue
         if state['responses'] != last_resp:
             last_resp = state['responses']
             if state['responses'] <= keys:
@@ -160,18 +226,30 @@ def main():
         if state['responses'] > keys and 'done_at' not in state:
             state['done_at'] = mpu.processorCycles + 600000
 
-    # render screen
-    scr = 0x7400
+    # render screen: address from the LMS instruction of the display list
+    dl = mem[0xD402] | mem[0xD403] << 8
+    while mem[dl] & 0x4F != 0x42:
+        dl += 1
+    scr = mem[dl + 1] | mem[dl + 2] << 8
     def i2a(c):
         c &= 0x7F
         if c < 0x40: return chr(c + 0x20)
         if c < 0x60: return chr(c - 0x40) if c - 0x40 >= 0x20 else '.'
         return chr(c)
-    print(f"mode {mode}, commands: " + ", ".join(f"{c:#04x}->{s if isinstance(s, str) else hex(s)}" for c, s in log))
+    if text is None:
+        print(f"mode {mode}, commands: " + ", ".join(f"{c:#04x}->{s if isinstance(s, str) else hex(s)}" for c, s in log))
+    else:
+        n2 = sum(s == 2 for _, s in log)
+        bad = [(hex(c), s) for c, s in log if s not in (0, 2)]
+        print(f"{state['frame']} frames, {len(log)} commands, {n2} with a new screen, errors: {bad or 'none'}, "
+              f"screen at ${scr:04X} (speed figures are not real: simulated timer)")
+    rows = ["".join(i2a(mem[scr + r * 40 + x]) for x in range(40)) for r in range(24)]
     print("+" + "-" * 40 + "+")
-    for r in range(24):
-        print("|" + "".join(i2a(mem[scr + r * 40 + x]) for x in range(40)) + "|")
+    for r in rows:
+        print("|" + r + "|")
     print("+" + "-" * 40 + "+")
+    if expect is not None and not any(expect in r for r in rows):
+        sys.exit(f"expected text not on the screen: {expect!r}")
 
 
 if __name__ == '__main__':

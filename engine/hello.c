@@ -72,9 +72,10 @@ int a8_entry(const a8_launch_t *desc)
  *     → usable: page[2..0x7F] = $D502-$D57F (126 bytes) and 8 KB at $A000.
  *   - r3 is a 256-byte buffer ON THE FIRMWARE STACK: never write past it!
  *   - Other return values: no copy, only the status goes to $D500.
- *   - On hardware the window still showed the client after the FIRST status-2
- *     reply and the 8 KB page only from the second one on. That is why the client
- *     sends CMD_V3_INIT once at startup.
+ *   - The 8 KB pages alternate between bank 1 and bank 0, but the window stays on
+ *     bank 0 until the client writes to $D500+bank. The hello client never does, so
+ *     it only sees every second page; CMD_V3_INIT at startup uses up bank 1.
+ *     (cpm.s selects the bank properly.)
  */
 #define CMD_V3_HELLO 0x20
 #define CMD_V3_DESC  0x21

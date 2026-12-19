@@ -27,7 +27,7 @@ python3 -m venv .venv
 source .venv/bin/activate        # once per shell
 python3 -m pip install -r requirements.txt
 
-make LLVM=$(brew --prefix llvm)/bin/     # → build/A8HELLO.MPE
+make LLVM=$(brew --prefix llvm)/bin/     # → build/A8HELLO.MPE, build/A8CPM.MPE
 ```
 
 Copy `build/A8HELLO.MPE` to the root of the cartridge's storage and open it from HamsterOS or the
@@ -45,6 +45,13 @@ ENGINE RUNNING - READY FOR CP/M :-)
 
 Press a key to switch between command `$20` (text) and `$21` (hex dump of the launch descriptor).
 
+### Z80 test package
+
+`build/A8CPM.MPE` runs a small Z80 program on the RP2040: it measures the emulation speed and then
+echoes what you type (Ctrl-C restarts it). SELECT switches between direct display from the cartridge
+window (black border) and a copy in Atari RAM (blue border). A red border means that the engine does
+not answer.
+
 ### Testing without hardware
 
 Put the firmware UF2 into `firmware/` (the installer's `FIRMWARE.UPD` *is* a UF2 — just copy and
@@ -53,6 +60,7 @@ rename it to `firmware/A8PicoCart-MPE.uf2`). It is not part of this repository.
 ```sh
 make check   # runs the firmware's own A8R1 validator (Unicorn) + an engine test run
 make sim     # end-to-end simulation: 6502 client (py65) ↔ bus model ↔ ARM engine (Unicorn)
+make sim-cpm # the same for the Z80 package, with text typed on the simulated keyboard
 make probe   # compatibility check of a new firmware version against the known interface
 
 make test      # Z80 core unit tests (no firmware needed)
@@ -66,7 +74,8 @@ make -j2 zex   # ZEXDOC + ZEXALL on the host (downloads both, about 20 s)
 | `$D5E0–$D5EE` | 15 argument bytes |
 | `$D5EF` | write command (own commands from `$20`; `$12–$15` are taken by the firmware) |
 | `$D500` | `1` = busy, then the engine's status (`$02` = reply ready) |
-| `$D501` | bank 0/1 (alternates, double buffering) |
+| `$D501` | bank 0/1 of the new 8 KB page (alternates, double buffering) |
+| `$D500+n` (write) | show bank n in the cartridge window; it does not switch by itself |
 | `$D502–$D57F` | 126 bytes reply page |
 | `$A000–$BFFF` | 8 KB reply page (cartridge window) |
 
@@ -79,9 +88,9 @@ and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view i
 ## Repository layout
 
 ```
-engine/     hello.c, z80.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
+engine/     cpm.c, z80.c, hello.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
 tests/      z80_unit.c, z80_com.c                host tests for the Z80 core
-client/     client.s, client.cfg                 Atari side (ca65), 8 KB cartridge image
+client/     cpm.s, client.s (hello), client.cfg  Atari side (ca65), 8 KB cartridge images
 tools/      a8pack.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
 docs/       SUMMARY.md
 .vscode/    build/check/sim tasks

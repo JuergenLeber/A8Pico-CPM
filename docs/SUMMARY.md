@@ -24,10 +24,12 @@ A8Pico-CPM/
 ├── engine/
 │   ├── hello.c              hello engine V4 (entry + command handler)
 │   ├── engine.ld            linker script (image @0, globals @0x01000000)
+│   ├── cpm.c                Z80 engine: time slices, BIOS calls, 40x24 terminal
 │   ├── z80.c, z80.h         Z80 core, no RP2040 dependencies
 │   └── a8mpe_abi.h          interface (rev. 5, fields marked confirmed/likely/open)
 ├── tests/                   host tests for the Z80 core (make test, make zex)
 ├── client/
+│   ├── cpm.s                client for cpm.c: display from $A000, keyboard, $30 once per frame
 │   ├── client.s             Atari client (ca65), 8 KB cartridge, runs from RAM at $2000, OS off
 │   └── client.cfg           ld65 layout
 ├── tools/
@@ -78,7 +80,8 @@ STA $D5EF          command ($20…)   ──►    $D500 := 1 (busy)            
 LDA $D500 until ≠ 1                 ◄──    status 02: page → $D501..,     ◄──    return 0x02
                                            $D501 := bank, 8K → $A000
 LDA $D502..$D57F   126-byte reply
-LDA $A000..$BFFF   8 KB reply (from the 2nd status-02 reply on)
+LDX $D501 / STA $D500,X   show the new bank at $A000
+LDA $A000..$BFFF   8 KB reply
 ```
 
 | Element | Meaning |
@@ -86,10 +89,12 @@ LDA $A000..$BFFF   8 KB reply (from the 2nd status-02 reply on)
 | `$D5E0–$D5EE` | 15 argument bytes → `args` (r1) |
 | `$D5EF` | command → `cmd` (r0). **`$12–$15` are intercepted by the firmware**, so use own commands from `$20` |
 | `$D500` | `1` = busy, then the engine's return value |
-| `$D501` | bank 0/1, alternates on every status-02 reply (double buffering) |
+| `$D501` | bank of the latest status-02 reply: 1, 0, 1, … (double buffering) |
+| write to `$D500+n` (n < `$80`) | cartridge window = bank n (any value; 1 = bank 1, all others = bank 0). **The window never switches by itself** |
+| write to `$D580–$D5DF` | cartridge window off |
 | `$D502–$D57F` | `page[2..0x7F]` (r3), 126 bytes |
 | `$D580–$D5FF` | a different 1 KB buffer (`desc+0x60`), sub-bank via `$D5EC & 7` (use still open) |
-| `$A000–$BFFF` | 8 KB page (r2), from the **second** status-02 reply on; the first one only switches modes, which is why the client sends `$22` (init) at startup |
+| `$A000–$BFFF` | 8 KB page (r2) of the selected bank. Bank 0 is selected at the start and holds `client.bin`; the first reply goes to bank 1. The hello client never selects a bank, so it sends `$22` (init) at startup and then sees every second page |
 
 Rules for engines:
 - **`page` (r3) lives on the firmware's stack: write at most 256 bytes!** (The V2 diagnostic wrote 1 KB, which overwrote the stack and swallowed the first command.)
@@ -98,7 +103,7 @@ Rules for engines:
 
 Descriptor as measured (1.6.56): version 1, size 0xB4, profile 2, `work_base 0x2000A220` (80 KB), regions `0x2000A220/0x14000`, `0x20003BC0/0x6000`, `0x2003C86C/0x2004`, `0x2003E898/0xF00`, `0x2002C6B0/0xF000`, `atari_in 0x2003C480`, `d5xx 0x2003BF80`, `buf60 0x2003C080`, `cart_buf 0x20028220`, VM interface `0x20003B8C`. All fields are in `a8mpe_abi.h`.
 
-From the 1.6.56 disassembly (not yet measured on hardware): the 8 KB pages (r2) are at `work_base + (bank + 14) * 0x2000`, i.e. `0x20026220` (bank 0) and `0x20028220` (bank 1). They lie **outside** the 80 KB work RAM, which ends at `0x2001E220`, so 64 KB of Z80 RAM plus 16 KB for the engine fit. The firmware sets the system clock to 250 MHz.
+From the 1.6.56 disassembly: the 8 KB pages (r2) are at `work_base + (bank + 14) * 0x2000`, i.e. `0x20026220` (bank 0) and `0x20028220` (bank 1). They lie **outside** the 80 KB work RAM, which ends at `0x2001E220`, so 64 KB of Z80 RAM plus 16 KB for the engine fit. The firmware sets the system clock to 250 MHz.
 
 Firmware addresses 1.6.56: validator `0x1000FE14`, descriptor builder `0x1001306C`, runtime loops `0x10015B02`/`0x1003FFD2`, bus loop `0x1003FCD8`, firmware command filter `0x10011E6C`.
 SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C1E`/`0x100400EA` (handler call).
@@ -114,7 +119,7 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 | Symptom | Meaning |
 |---|---|
 | Hearts instead of text | zero bytes — the data doesn't arrive at that address |
-| `$A000` lines show client code (`` `xX"…``) | 8 KB window not switched yet; check the init `$22`, or a second command helps |
+| `$A000` lines show client code (`` `xX"…``) or only every second update is visible | the client does not select the bank from `$D501` |
 | Status 89 | handler got no page → wrong runtime mode; check A8P1 fields +0x24/+0x2C |
 | Command has no effect | number is intercepted by the firmware (`$12–$15`) |
 
@@ -130,7 +135,12 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 
 ## 8. Road to CP/M
 
-1. **Z80 core:** done, `engine/z80.c` (own instruction-level core, about 5 KB of Thumb code, not yet linked into the engine). Passes ZEXDOC, ZEXALL (`make -j2 zex`) and the unit tests (`make test`). Estimate without flash cache misses: equivalent to a Z80 at about 20 MHz while it runs. 64 KB Z80 RAM go into `desc->work_base`.
+1. **Z80 core:** done, `engine/z80.c` (own instruction-level core, about 5 KB of Thumb code). Passes ZEXDOC, ZEXALL (`make -j2 zex`) and the unit tests (`make test`). Estimate without flash cache misses: equivalent to a Z80 at about 20 MHz while it runs. 64 KB Z80 RAM go into `desc->work_base`.
+   **Z80 echo package:** runs on hardware (800XL, 1.6.56): **18.7 MHz Z80 equivalent while running, 11.4 MHz overall**. `A8CPM.MPE` = `engine/cpm.c` + `client/cpm.s`:
+   - `$31` RESET = cold start; `$30` RUN = one slice of up to 12 ms, `$D5E0` = ASCII key, `$D5E1` = key sequence number
+   - status `$02` = new screen (960 bytes of ANTIC 2 codes at `$A000`), `$00` = unchanged, no page switch
+   - BIOS at `FE00h`: JP table as in CP/M 2.2, each target is `OUT (function),A` / `RET`. CONIN without a key ends the slice and is repeated in the next one
+   - Display straight from `$A000`, keyboard and echo confirmed on hardware. The client switches banks in the vertical blank; SELECT = fall back to a RAM copy
 2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
    - `$D502…`: status bytes (output pending, cursor, drive activity)
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer

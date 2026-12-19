@@ -1,8 +1,9 @@
-# A8Pico-CPM — A8R1 hello engine + Atari client -> A8HELLO.MPE
+# A8Pico-CPM — A8R1 engines + Atari clients -> A8CPM.MPE, A8HELLO.MPE (diagnostics)
 #
-#   make            builds build/A8HELLO.MPE
+#   make            builds build/A8CPM.MPE and build/A8HELLO.MPE
 #   make check FW=path/A8PicoCart-MPE.uf2   checks with the firmware's own validator
 #   make sim   FW=...                       end-to-end simulation (6502 + ARM)
+#   make sim-cpm                            simulation of the CP/M package with typed input
 #   make probe FW=...                       compatibility check of a new firmware version
 #   make test                               Z80 core unit tests on the host
 #   make -j2 zex                            ZEXDOC + ZEXALL on the host
@@ -26,7 +27,7 @@ CFLAGS  = --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -mthumb -Os \
           -fno-unwind-tables -fno-asynchronous-unwind-tables \
           -Wall -Wextra -Iengine
 
-all: $(B)/A8HELLO.MPE
+all: $(B)/A8CPM.MPE $(B)/A8HELLO.MPE
 
 $(B):
 	mkdir -p $(B)
@@ -44,15 +45,40 @@ $(B)/client.bin: client/client.s client/client.cfg | $(B)
 	$(CA65) -o $(B)/client.o -l $(B)/client.lst client/client.s
 	$(LD65) -C client/client.cfg -o $@ -m $(B)/client.map -Ln $(B)/client.lbl $(B)/client.o
 
+# the CP/M engine: Z80 core (-O2, it is the hot loop) + BIOS/terminal
+$(B)/cpm.o: engine/cpm.c engine/z80.h engine/a8mpe_abi.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/z80.o: engine/z80.c engine/z80.h | $(B)
+	$(CC) $(CFLAGS) -O2 -c $< -o $@
+
+$(B)/cpm.elf: $(B)/cpm.o $(B)/z80.o engine/engine.ld
+	$(LD) -T engine/engine.ld --emit-relocs -Map $(B)/cpm.map -o $@ $(B)/cpm.o $(B)/z80.o
+
+$(B)/cpm.a8r: $(B)/cpm.elf tools/a8pack.py
+	$(PY) tools/a8pack.py engine $< $@
+
+$(B)/cpm.bin: client/cpm.s client/client.cfg | $(B)
+	$(CA65) -o $(B)/cpmc.o -l $(B)/cpmc.lst client/cpm.s
+	$(LD65) -C client/client.cfg -o $@ -m $(B)/cpmc.map $(B)/cpmc.o
+
+$(B)/A8CPM.MPE: $(B)/cpm.bin $(B)/cpm.a8r
+	$(PY) tools/a8pack.py package $@ --client $(B)/cpm.bin --engine $(B)/cpm.a8r \
+	    --id A8CPM --title "A8Pico-CPM (Z80 echo test)"
+
 $(B)/A8HELLO.MPE: $(B)/client.bin $(B)/engine.a8r
 	$(PY) tools/a8pack.py package $@ --client $(B)/client.bin --engine $(B)/engine.a8r \
 	    --id A8HELLO --title "A8Pico-CPM Hello (A8R1 test)"
 
-check: $(B)/A8HELLO.MPE
+check: $(B)/A8HELLO.MPE $(B)/A8CPM.MPE
 	$(PY) tools/fwcheck.py $(FW) $(B)/A8HELLO.MPE --run
+	$(PY) tools/fwcheck.py $(FW) $(B)/A8CPM.MPE
 
 sim: $(B)/A8HELLO.MPE
 	$(PY) tools/sim_client.py $(FW) $(B)/A8HELLO.MPE --mode vm --keys 1
+
+sim-cpm: $(B)/A8CPM.MPE
+	$(PY) tools/sim_client.py $(FW) $(B)/A8CPM.MPE --type "Hello, Z80! 123\n" --expect "Hello, Z80! 123"
 
 probe: $(B)/A8HELLO.MPE
 	$(PY) tools/fwprobe.py $(FW) $(B)/A8HELLO.MPE
@@ -84,5 +110,5 @@ zexdoc zexall: %: $(B)/z80_com $(B)/%.com
 clean:
 	rm -rf $(B)
 
-.PHONY: all check sim probe test zex zexdoc zexall clean
+.PHONY: all check sim sim-cpm probe test zex zexdoc zexall clean
 .SECONDARY:

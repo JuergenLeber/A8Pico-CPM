@@ -133,9 +133,11 @@ typedef struct {
  *   Return 0x02 = "reply ready":                                [confirmed]
  *     $D500 = 0x02, $D501 = bank (0/1, alternating), $D502-$D57F = page[2..0x7F]
  *     (126 usable bytes; $D580-$D5FF shows the 1 KB buffer desc+0x60 instead,
- *     banked via $D5EC&7). Cartridge window $A000-$BFFF = 8 KB page,
- *     BUT only from the second status-2 reply on (the first one switches
- *     the mode; the window still shows client.bin)                [confirmed]
+ *     banked via $D5EC&7). The 8 KB page belongs to the bank in $D501, but
+ *     the window $A000-$BFFF does NOT switch by itself: the client selects it
+ *     with a write (any value) to $D500+bank. Bank 0 (0x20026220) is selected at
+ *     the start and holds client.bin, bank 1 = 0x20028220; the first reply goes
+ *     to bank 1. A write to $D580-$D5DF switches the cartridge off. [confirmed]
  *   Other return values: only $D500 = status, no copy.               [confirmed]
  *   1 = "busy" is reserved; 0x88 = unknown command (GGVM convention). */
 typedef uint32_t (*a8_command_fn)(uint32_t cmd, const uint8_t *args, uint8_t *page8k,
