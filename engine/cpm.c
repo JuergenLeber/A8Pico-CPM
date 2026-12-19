@@ -14,10 +14,16 @@
  * Z80 side: original CCP (E400h) and BDOS (EC06h) for 64K. The BIOS is a JP table at
  * FA00h; every target is OUT (function),A / RET and z80_out() does the work.
  *
- * Drives: A: = read-only image in flash, B: = 16 KB RAM disk in the work RAM behind
- * the Z80 memory. Both have 1 KB blocks, 64 sectors per track and no skew.
+ * Drives, both with 1 KB blocks, 64 sectors per track and no skew:
+ *   A: read-only image in flash
+ *   B: 256 KB on the cartridge storage, in 64 files of 4 KB (/CPM/B/B00.DAT-B63.DAT; a
+ *      missing file reads as empty). Four of them are cached in the 16 KB work RAM
+ *      behind the Z80 memory. Changes are saved at every warm start, when the Z80 has
+ *      been waiting for a key for a moment, and when the cache needs the space.
+ *      Without usable file services in the firmware, B: is a 16 KB RAM disk instead.
  */
 #include "a8mpe_abi.h"
+#include "cartfile.h"
 #include "z80.h"
 #include "font.h"
 
@@ -52,7 +58,11 @@ enum { F_BOOT, F_WBOOT, F_CONST, F_CONIN, F_CONOUT, F_LIST, F_PUNCH, F_READER, F
 
 #define DRIVES      2
 #define SPT         64                  /* 128-byte sectors per track */
-#define RAMDISK     0x4000
+#define RAMDISK     0x4000              /* also the size of the cache */
+#define CHUNK       0x1000              /* size of a file of drive B: */
+#define CHUNKS      64
+#define SLOTS       (RAMDISK / CHUNK)
+#define SAVE_DELAY  25                  /* slices waiting for a key before saving */
 
 extern const uint8_t cpm_sys[], disk_a[], disk_a_end[];     /* blobs.s */
 
@@ -67,6 +77,10 @@ static uint8_t  g_font[128 * 8];            /* rows as low nibbles, in RAM for s
 static uint8_t  g_keys[32], g_kin, g_kout, g_kseq;
 static uint8_t  g_wait;                     /* CONIN without a key: end the slice */
 static uint8_t  g_bench;                    /* 1 = start requested, 2 = report requested */
+static uint8_t  g_booted, g_files;          /* g_files: B: is on the cartridge storage */
+static uint8_t  g_chunk[SLOTS], g_changed[SLOTS];       /* cache; chunk 0xFF = free */
+static uint32_t g_used[SLOTS], g_clock;
+static uint8_t  g_unsaved, g_savefail, g_idle;
 static uint8_t  g_drive;
 static uint16_t g_track, g_sector, g_dma;
 static uint32_t g_bt, g_bus, g_bstart;      /* T-states, microseconds in slices, start */
@@ -211,7 +225,74 @@ static void render(uint8_t *p)
 /* ---------------------------------------------------------------- disks */
 static uint32_t disk_size(uint32_t drive)
 {
-    return drive ? RAMDISK : (uint32_t)(disk_a_end - disk_a);
+    if (!drive) return (uint32_t)(disk_a_end - disk_a);
+    return g_files ? CHUNKS * CHUNK : RAMDISK;
+}
+
+static void chunk_path(char *p, uint32_t chunk)
+{
+    static const char name[] = "/CPM/B/B00.DAT";
+    uint32_t tens = udiv(chunk, 10);
+    for (uint32_t i = 0; i < sizeof name; i++) p[i] = name[i];
+    p[8] = (char)('0' + tens);
+    p[9] = (char)('0' + chunk - tens * 10);
+}
+
+static int slot_save(uint8_t *cache, uint32_t slot)
+{
+    char path[16];
+    chunk_path(path, g_chunk[slot]);
+    if (cf_write(path, cache + slot * CHUNK, CHUNK) != CF_OK) return 0;
+    g_changed[slot] = 0;
+    return 1;
+}
+
+/* Saves all changes, the directory (chunk 0) last: if the power fails in between, the
+ * old directory does not know the new data yet. Returns 0 on errors. */
+static int disk_save(uint8_t *cache)
+{
+    if (!g_unsaved || !g_files) return 1;
+    for (uint32_t dir = 0; dir < 2; dir++)
+        for (uint32_t i = 0; i < SLOTS; i++)
+            if (g_changed[i] && (g_chunk[i] == 0) == dir && !slot_save(cache, i)) {
+                g_savefail = 1;
+                return 0;
+            }
+    g_unsaved = g_savefail = 0;
+    return 1;
+}
+
+/* returns the cached chunk or 0 on errors */
+static uint8_t *chunk_get(uint8_t *cache, uint32_t chunk)
+{
+    uint32_t i, best = 0;
+    uint8_t *p;
+    char path[16];
+    int r;
+
+    g_clock++;
+    for (i = 0; i < SLOTS; i++) {
+        if (g_chunk[i] == chunk) {
+            g_used[i] = g_clock;
+            return cache + i * CHUNK;
+        }
+        if (g_used[i] < g_used[best]) best = i;
+    }
+    if (g_changed[best]) {
+        if (g_chunk[best] ? !slot_save(cache, best) : !disk_save(cache)) return 0;
+    }
+    p = cache + best * CHUNK;
+    g_chunk[best] = 0xFF;
+    g_used[best] = 0;
+    chunk_path(path, chunk);
+    r = cf_read(path, p, CHUNK);
+    if (r == CF_NOTFOUND)
+        for (i = 0; i < CHUNK; i++) p[i] = 0xE5;
+    else if (r != CF_OK)
+        return 0;
+    g_chunk[best] = (uint8_t)chunk;
+    g_used[best] = g_clock;
+    return p;
 }
 
 /* returns the BIOS result: 0 = OK, 1 = error */
@@ -219,15 +300,47 @@ static uint8_t disk_io(uint8_t *mem, int write)
 {
     uint32_t pos = ((uint32_t)g_track * SPT + g_sector) * 128;
     uint8_t *ram = mem + 0x10000;
+    const uint8_t *src;
 
     if (g_drive >= DRIVES || g_sector >= SPT || pos >= disk_size(g_drive) || (write && !g_drive))
         return 1;
+    if (!g_drive) {
+        src = disk_a + pos;
+    } else if (!g_files) {
+        src = ram + pos;
+    } else {
+        src = chunk_get(ram, pos / CHUNK);
+        if (!src) return 1;
+        if (write) {
+            g_changed[(uint32_t)(src - ram) / CHUNK] = 1;
+            g_unsaved = 1;
+            g_savefail = g_idle = 0;
+        }
+        src += pos % CHUNK;
+    }
     for (uint32_t i = 0; i < 128; i++) {
         uint8_t *m = &mem[(uint16_t)(g_dma + i)];
-        if (write) ram[pos + i] = *m;
-        else *m = g_drive ? ram[pos + i] : disk_a[pos + i];
+        if (write) ((uint8_t *)src)[i] = *m;    /* never drive A:, see above */
+        else *m = src[i];
     }
     return 0;
+}
+
+/* empties the cache and finds out whether B: can be a disk on the cartridge storage */
+static void disk_init(uint8_t *cache)
+{
+    g_clock = 0;
+    g_unsaved = g_savefail = g_idle = 0;
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        g_chunk[i] = 0xFF;
+        g_changed[i] = 0;
+        g_used[i] = 0;
+    }
+    g_files = 1;
+    if (!chunk_get(cache, 0)) {
+        g_files = 0;
+        for (uint32_t i = 0; i < RAMDISK; i++) cache[i] = 0xE5;     /* empty directory */
+    }
 }
 
 /* ---------------------------------------------------------------- system start */
@@ -249,14 +362,20 @@ static void make_bios(uint8_t *mem)
         put16(b, SPT);
         b[2] = 3; b[3] = 7; b[4] = 0;           /* BSH, BLM, EXM: 1 KB blocks */
         put16(b + 5, disk_size(d) / 1024 - 1);  /* DSM */
-        put16(b + 7, 63);                       /* DRM: 64 directory entries = 2 blocks */
-        b[9] = 0xC0;                            /* AL0; AL1, CKS, OFF = 0 */
+        if (d && g_files) {
+            put16(b + 7, 127);                  /* DRM: 128 directory entries = 4 blocks */
+            b[9] = 0xF0;                        /* AL0; AL1, CKS, OFF = 0 */
+        } else {
+            put16(b + 7, 63);
+            b[9] = 0xC0;
+        }
     }
 }
 
 /* warm start: reload CCP and BDOS; the rest of the memory stays as it is (SAVE) */
 static void boot(uint8_t *mem)
 {
+    if (!disk_save(mem + 0x10000)) con_str("\r\nDrive B: could not be saved!\r\n");
     for (uint32_t i = 0; i < SYS_SIZE; i++) mem[CCP + i] = cpm_sys[i];
     make_bios(mem);
     jump(mem, BIOS + 3);
@@ -355,19 +474,29 @@ static void run_slice(void)
         }
         g_bench = 0;
     } while (!g_wait && !g_z.halted && prev - start < SLICE_US && total < SLICE_T);
+
+    if (!g_wait) {
+        g_idle = 0;
+    } else if (g_unsaved && !g_savefail && ++g_idle >= SAVE_DELAY) {
+        g_idle = 0;
+        if (!disk_save(g_z.mem + 0x10000)) con_str("\r\nDrive B: could not be saved!\r\n");
+    }
 }
 
 /* ---------------------------------------------------------------- engine interface */
 static void cold_start(uint8_t *mem)
 {
+    if (g_booted) disk_save(mem + 0x10000);
+    disk_init(mem + 0x10000);
+    g_booted = 1;
     for (uint32_t i = 0; i < 0x10000; i++) mem[i] = 0;
-    for (uint32_t i = 0; i < RAMDISK; i++) mem[0x10000 + i] = 0xE5;     /* empty directory */
     g_kin = g_kout = g_kseq = g_bench = 0;
     g_bt = g_bus = g_bstart = 0;
     g_inv = g_esc = 0;
     font_init();
     scr_clear();
-    con_str("A8PICO-CPM  64K CP/M 2.2\r\nA: ROM disk  B: 16K RAM disk\r\n");
+    con_str("A8PICO-CPM  64K CP/M 2.2\r\nA: read-only disk  B: ");
+    con_str(g_files ? "256K on the cartridge\r\n" : "16K RAM disk (not saved)\r\n");
     boot(mem);
     g_dirty = 1;
 }
@@ -376,7 +505,9 @@ int a8_entry(const a8_launch_t *desc)
 {
     if (!desc || desc->version != 1 || desc->size < 0xAC || desc->work_size < 0x10000 + RAMDISK)
         return 0;
-    cold_start(desc->work_base);
+    g_booted = 0;                       /* the first command does the cold start */
+    g_z.mem = desc->work_base;
+    cf_init(desc);
     return 1;
 }
 
@@ -392,6 +523,7 @@ uint32_t a8_command(uint32_t cmd, const uint8_t *args, uint8_t *page8k,
         cold_start(g_z.mem);
         break;
     case CMD_RUN:
+        if (!g_booted) cold_start(g_z.mem);
         if (args[1] != g_kseq) {
             uint32_t next = (g_kin + 1u) & (sizeof g_keys - 1);
             g_kseq = args[1];

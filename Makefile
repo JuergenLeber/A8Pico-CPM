@@ -46,7 +46,10 @@ $(B)/client.bin: client/client.s client/client.cfg | $(B)
 	$(LD65) -C client/client.cfg -o $@ -m $(B)/client.map -Ln $(B)/client.lbl $(B)/client.o
 
 # the CP/M engine: Z80 core (-O2, it is the hot loop) + BIOS/terminal
-$(B)/cpm.o: engine/cpm.c engine/z80.h engine/a8mpe_abi.h | $(B)
+$(B)/cpm.o: engine/cpm.c engine/z80.h engine/font.h engine/cartfile.h engine/a8mpe_abi.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/cartfile.o: engine/cartfile.c engine/cartfile.h engine/a8mpe_abi.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(B)/z80.o: engine/z80.c engine/z80.h | $(B)
@@ -73,7 +76,7 @@ $(CPMDIR)/cpm22.sys: $(CPMDIR)/cpm.bin $(CPMDIR)/cpm22-1.dsk tools/mkdisk.py $(D
 $(B)/blobs.o: engine/blobs.s $(CPMDIR)/cpm22.sys
 	$(CC) --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -c -Wa,-I$(CPMDIR) $< -o $@
 
-CPMOBJ = $(B)/cpm.o $(B)/z80.o $(B)/blobs.o
+CPMOBJ = $(B)/cpm.o $(B)/cartfile.o $(B)/z80.o $(B)/blobs.o
 $(B)/cpm.elf: $(CPMOBJ) engine/engine.ld
 	$(LD) -T engine/engine.ld --emit-relocs -Map $(B)/cpm.map -o $@ $(CPMOBJ)
 

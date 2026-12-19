@@ -197,25 +197,48 @@ typedef struct {
     uint32_t unk94;
     uint32_t unk98, unk9c;
     uint32_t unka0;
-    const struct a8_services *svc; /* 0xa4 services table, see below. NOT used by any
-                                      of the three engines Doom/GGVM/Tritari [confirmed] */
+    const struct a8_services *svc; /* 0xa4 services table (files), see below. NOT used by
+                                      any of the engines Doom/GGVM/Tritari [confirmed] */
     const struct a8_bus_if  *bus;  /* 0xa8 only if a package flag is set;
                                       Doom requires it          [confirmed] */
 } a8_launch_t;
 
 /* ---------------------------------------------------------------- services table */
-/* Static in flash at 0x10032554. 26 slots. Calling convention seen so far:
- * fn(x, uint64_t session_token in r1:r2, ...). The firmware compares the token
- * with the running session; return < 0 = error (-8 = wrong state/no session,
- * -1 = invalid argument).                                            [likely] */
+/* Static in flash (1.6.56: 0x1003A080). Signatures and checks below were read from the
+ * 1.6.56 disassembly; cartfile.c uses them.                         [confirmed]
+ *   - ctx is ignored. Paths are absolute ("/DIR/FILE.EXT"); /SYS and some system files
+ *     are protected.
+ *   - Results: >= 0 OK, -1 invalid argument or file system error, -2 not available now,
+ *     -3 size/offset out of range, -4 not found, -5 busy (a write is open),
+ *     -7 exists already, -8 wrong token or no write open
+ *   - One file at a time can be written, only as a whole and in order: create, write...,
+ *     commit. The old file stays valid until commit has read the new one back and
+ *     compared its CRC32; any failure restores it.
+ *   - Mapping a file with vm->open_map() blocks create/mkdir/remove/rename (-2). */
+typedef struct { uint32_t serial, session; } a8_token_t;    /* passed by value */
+
 typedef struct a8_services {
-    uint32_t version;          /* 1                                 [confirmed] */
-    uint32_t size;             /* 0x78                              [confirmed] */
-    uint32_t caps;             /* 0x00018DBF capability bitmask     [likely] */
+    uint32_t version;          /* 0x00 = 1 */
+    uint32_t size;             /* 0x04 = 0x78 */
+    uint32_t caps;             /* 0x08 = 0x00018DBF capability bitmask [likely] */
     uint32_t reserved;
-    void    *fn[26];           /* 0x10..0x74; 0x6c/0x70 empty. Semantics [open];
-                                  0x10/0x18 call FatFS-like routines
-                                  → probably file open/read          [likely] */
+    void    *list_dir;         /* 0x10                               [open] */
+    int    (*read)(const void *ctx, const char *path, uint32_t offset, void *buf, uint32_t len);
+                               /* 0x14 len <= 4096; returns the number of bytes read */
+    void    *stat;             /* 0x18 (ctx, path, info[0x68])       [likely] */
+    int    (*create)(const void *ctx, const char *path, uint32_t size, uint32_t crc32,
+                     uint32_t flags, a8_token_t *token);
+                               /* 0x1c flags bit0 = replace an existing file,
+                                  bit1 = compare with crc32 at commit; size <= 16 MB */
+    int    (*write)(const void *ctx, a8_token_t token, uint32_t offset, const void *buf,
+                    uint32_t len);
+                               /* 0x20 offset = bytes written so far, len <= 4096 */
+    int    (*commit)(const void *ctx, a8_token_t token);    /* 0x24 */
+    int    (*abort)(const void *ctx, a8_token_t token);     /* 0x28 */
+    int    (*mkdir)(const void *ctx, const char *path);     /* 0x2c */
+    int    (*remove)(const void *ctx, const char *path, uint32_t is_dir);       /* 0x30 */
+    int    (*rename)(const void *ctx, const char *from, const char *to);        /* 0x34 */
+    void    *fn38[16];         /* 0x38..0x74; 0x6c/0x70 empty        [open] */
 } a8_services_t;
 
 /* ---------------------------------------------------------------- bus interface */
@@ -252,10 +275,12 @@ typedef struct a8_vm_if {
                                   uses /A8X1CACHE.DAT for it. GGVM loads ROMs this way. [likely, strong] */
     void    *fn14;             /* 0x14                                 [open] */
     const char *selected;      /* 0x18 path of the selected file (RAM 0x20003CA0) [likely] */
-    void    *fn1c, *fn20, *fn24; /* [open]; fn24 → probably save/write via
-                                    /SYS/MPEWORK.BIN (see fn2c)        [likely] */
+    void    *fn1c, *fn20, *fn24; /* write the work file /SYS/MPEWORK.BIN (max. 0x80080
+                                    bytes) as a whole: begin(size), write(buf, len),
+                                    finish(commit). Shared by all packages; use the
+                                    services table for own files        [confirmed] */
     uint8_t *buf28;            /* 0x28 = 0x20026370                    [open] */
-    void    *fn2c;             /* 0x2c uses /SYS/MPEWORK.BIN           [likely] */
+    void    *fn2c;             /* 0x2c resume(size, offset, crc) of the work file [likely] */
 } a8_vm_if_t;
 
 /* A8P1 header differences: Doom  +0x24=2,  +0x28=0x11, +0x2c=1

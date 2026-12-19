@@ -1,7 +1,8 @@
 A8PICO-CPM
 
 A: read-only disk in the cartridge
-B: 16K RAM disk, lost at power-off
+B: 256K on the cartridge, for your files
+   Saved when the A> or B> prompt appears.
 
 SPEED    measures the Z80 speed
 STAT     disk space

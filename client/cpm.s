@@ -161,7 +161,7 @@ send:   ldx key
         ldx keyseq
         stx D5ARGS+1
         sta D5CMD
-        ldy #60                 ; about 1 s
+        ldy #250                ; 4-5 s, saving drive B: takes time
 @frame: ldx frame
 @poll:  lda D5STAT
         cmp #1                  ; busy?

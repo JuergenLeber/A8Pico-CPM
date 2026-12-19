@@ -26,6 +26,7 @@ A8Pico-CPM/
 │   ├── engine.ld            linker script (image @0, globals @0x01000000)
 │   ├── cpm.c                CP/M engine: time slices, BIOS, disks, 80x24 terminal
 │   ├── font.h               4x8 character set
+│   ├── cartfile.c, .h       files on the cartridge storage (services table)
 │   ├── blobs.s              includes CCP/BDOS and drive A: from build/cpm22
 │   ├── z80.c, z80.h         Z80 core, no RP2040 dependencies
 │   └── a8mpe_abi.h          interface (rev. 5, fields marked confirmed/likely/open)
@@ -39,6 +40,7 @@ A8Pico-CPM/
 │   ├── a8pack.py            ELF → A8R1 → A8P1, `info` with all loader checks
 │   ├── fwcheck.py           firmware's own validator (located automatically) + engine test run
 │   ├── sim_client.py        end-to-end simulation 6502 + ARM with the measured protocol
+│   ├── simfs.py             simulated storage below the real service functions
 │   ├── fwprobe.py           compatibility check for new firmware versions
 │   └── re/                  analysis tools (UF2, disassembly, xrefs, A8P1 unpacker, 6502 disassembler)
 ├── docs/SUMMARY.md          this document
@@ -111,6 +113,14 @@ From the 1.6.56 disassembly: the 8 KB pages (r2) are at `work_base + (bank + 14)
 Firmware addresses 1.6.56: validator `0x1000FE14`, descriptor builder `0x1001306C`, runtime loops `0x10015B02`/`0x1003FFD2`, bus loop `0x1003FCD8`, firmware command filter `0x10011E6C`.
 SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C1E`/`0x100400EA` (handler call).
 
+### File services (`desc+0xA4`, from the 1.6.56 disassembly)
+
+Own files can be read and written with absolute paths (`/SYS` and some system files are protected). Signatures and error codes are in `a8mpe_abi.h`, the wrapper is `engine/cartfile.c`.
+
+- `+0x14` read(path, offset, buffer, length ≤ 4096), `+0x2C` mkdir, `+0x30` remove, `+0x34` rename
+- `+0x1C` create, `+0x20` write, `+0x24` commit, `+0x28` abort: a file is always written as a whole. The old one is replaced only after commit has read the new one back and compared the CRC32
+- Available to VM packages from `a8_entry` (read) or the first command (write) on. A mapping via `open_map()` blocks them
+
 ## 6. Testing on the cartridge
 
 1. Copy `build/A8HELLO.MPE` to the root of the cartridge storage and open it from HamsterOS or the menu.
@@ -131,8 +141,8 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 - Exact meaning of A8P1 +0x24 (0xFFFFFFFF) and of runtime modes 0/1/2 (`0x2003C664`)
 - The 1 KB buffer at `$D580` (`desc+0x60`): who fills it, and can the engine write it directly? (candidate for an extra 8 × 128 bytes)
 - 5th handler argument
-- Services table `desc+0xA4` (26 functions, not used by any known engine)
-- VM interface `desc+0x78`: `open_map(path, &blocks)` opens a file and returns 512-byte blocks straight from flash — the route for disk images. Write functions still unclear (probably via `/SYS/MPEWORK.BIN`)
+- Remaining functions of the services table (`0x10`, `0x18`, `0x38`–`0x74`)
+- VM interface `desc+0x78`: `open_map(path, &blocks)` opens a file and returns 512-byte blocks straight from flash. `+0x1C/+0x20/+0x24` write the shared work file `/SYS/MPEWORK.BIN` (begin, write, finish)
 - Whether globals are zeroed at start (the engine initialises them itself)
 - On every new firmware, run `make probe FW=…` first; the addresses in this document are for 1.6.56
 
@@ -149,15 +159,14 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
    - original CCP `E400h` and BDOS `EC06h`; a warm start reloads both from flash
    - both drives: 1 KB blocks, 64 sectors per track, 64 directory entries, no skew
    - A: = image in the engine (flash, read-only; a write returns a BIOS error). The 1.6.56 validator accepts engines of 384 KB, but not 512 KB
-   - B: = 16 KB RAM disk at `work_base + 0x10000`
-   - open: writable disks on the cartridge storage (`vm->open_map()`)
+   - B: = 256 KB in 64 files `/CPM/B/B00.DAT`–`B63.DAT` of 4 KB (chunk n = bytes n × 4096 of the disk; a missing file = empty), 4 chunks cached at `work_base + 0x10000`. Saved at every warm start, after 25 slices of waiting for a key, and when the cache is full; the directory (chunk 0) last. Simulated with the real service code of 1.6.56, hardware test pending. Fallback without services: 16 KB RAM disk
 2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
    - `$D502…`: status bytes (output pending, cursor, drive activity)
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer
 
    Later: check whether `desc+0x74` (TIMER_IRQ_3) can keep the Z80 running without the Atari's clock.
 3. **BIOS:** CONIN gets key codes via the arguments `$D5E0…`; CONOUT writes into a terminal buffer (VT52/ADM-3A) in the engine; the engine renders, the Atari only displays.
-4. **Drives:** disk images via `vm->open_map()` (read directly through the block table); writing still to be figured out.
+4. **Drives:** done, see CP/M 2.2 above.
 5. **Client:** 80 columns via ANTIC F (320×192) straight from the cartridge window or from a RAM copy; CP/M keyboard mapping.
 
 ## 9. Legal

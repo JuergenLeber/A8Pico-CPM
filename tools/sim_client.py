@@ -5,9 +5,12 @@ sim_client.py — end-to-end simulation without hardware:
 
   sim_client.py <firmware.uf2> <PACKAGE.MPE> [--mode vm|fb] [--keys N]
   sim_client.py <firmware.uf2> <PACKAGE.MPE> --type "text\\n" [--expect "text"] [--png FILE]
+                [--store DIR] [--fail N] [--no-services]
       types the text on the simulated keyboard (after a start-up phase; \\p = pause), ends when
       everything has been typed and checks that the screen contains --expect.
       --png saves the bitmap of an ANTIC mode F screen.
+      --store keeps the files of the simulated cartridge storage in a host folder.
+      --fail N: writing to the storage fails after N successful writes.
 
 Models the bus behaviour from firmware 1.6.39 (bus loop 0x10038164):
   vm: write $D5EF -> $D500=1 (busy), engine handler(cmd, args, page8k, page, 0),
@@ -18,6 +21,7 @@ At the end it prints the Atari text screen (40x24).
 import os, re, struct, sys, zlib
 sys.path.insert(0, __import__('os').path.dirname(__file__))
 import fwcheck as F
+import simfs
 from py65.devices.mpu6502 import MPU
 from py65.memory import ObservableMemory
 from unicorn import UC_HOOK_MEM_READ
@@ -25,7 +29,7 @@ from unicorn.arm_const import *
 
 
 class Engine:
-    def __init__(self, fw, eng):
+    def __init__(self, fw, eng, store=None, fail=None, services=True):
         self.uc = F.make_uc(fw)
         h, image, secs = F.relocate(eng, F.sect_bases())
         self.h = h
@@ -39,6 +43,10 @@ class Engine:
         self.D5 = F.D5XX
         self.bank = 1                        # the firmware starts with bank 1
         self.uc.mem_write(F.DESC, F.make_desc())
+        self.fs = None
+        if services and simfs.available(fw):
+            self.fs = simfs.SimFS(self.uc, store, fail)
+            self.uc.mem_write(F.DESC + 0xA4, struct.pack('<I', simfs.SERVICES))
         assert self.call(h[6], F.DESC) == 1, "a8_entry failed"
 
     def timer(self, uc, access, addr, size, value, _):
@@ -123,7 +131,8 @@ def main():
         name = pkg[o:o + 64].split(b'\0')[0].decode().lower()
         fl, sz, off, ssz, c = struct.unpack_from('<5I', pkg, o + 64)
         members[name] = pkg[off:off + sz]
-    eng = Engine(fw, members['engine.a8r'])
+    eng = Engine(fw, members['engine.a8r'], opt('--store'),
+                 int(opt('--fail')) if opt('--fail') else None, '--no-services' not in sys.argv)
 
     mem = ObservableMemory()
     mpu = MPU(memory=mem)
@@ -273,6 +282,8 @@ def main():
         bad = [(hex(c), s) for c, s in log if s not in (0, 2)]
         print(f"{state['frame']} frames, {len(log)} commands, {n2} with a new screen, errors: {bad or 'none'}, "
               f"screen at ${scr:04X} (speed figures are not real: simulated timer)")
+        if eng.fs and eng.fs.log:
+            print("storage: " + ", ".join(eng.fs.log))
     if rows is None:
         rows = ["".join(i2a(mem[scr + r * 40 + x]) for x in range(40)) for r in range(24)]
     print("+" + "-" * len(rows[0]) + "+")

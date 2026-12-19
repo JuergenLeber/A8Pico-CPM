@@ -51,7 +51,10 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
 
 - **A:** read-only disk in the cartridge with the Digital Research tools, `SPEED.COM` (measures the
   emulation speed) and all files from `disk/`. Writing to it gives "Bad Sector".
-- **B:** 16 KB RAM disk, empty after every start
+- **B:** 256 KB for your own files, stored on the cartridge in `/CPM/B/B00.DAT` to `B63.DAT` (4 KB
+  each, created when needed). Changes are saved whenever the CP/M prompt appears or a program waits
+  for a key, so switch off at the prompt. To back up the disk, copy the folder `/CPM/B`. If the
+  firmware does not offer file services, B: is a 16 KB RAM disk instead.
 
 The terminal understands the ADM-3A control codes and the common VT52 escape sequences (list in
 `engine/cpm.c`), so install programs for "ADM-3A" or "VT52". A red border means that the engine does
@@ -96,7 +99,7 @@ and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view i
 ## Repository layout
 
 ```
-engine/     cpm.c, z80.c, hello.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
+engine/     cpm.c, cartfile.c, z80.c, hello.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
 tests/      z80_unit.c, z80_com.c                host tests for the Z80 core
 client/     cpm.s, client.s (hello), client.cfg  Atari side (ca65), 8 KB cartridge images
 tools/      a8pack.py, mkdisk.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
