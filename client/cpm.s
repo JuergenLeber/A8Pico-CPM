@@ -19,6 +19,7 @@ COLBK   = $D01A
 KBCODE  = $D209
 IRQEN   = $D20E
 SKCTL   = $D20F
+CONSOL  = $D01F
 SKSTAT  = $D20F
 PORTB   = $D301
 DMACTL  = $D400
@@ -220,6 +221,11 @@ scan_key:
         sta lastkb
         and #$3F
         tax
+        lda #$08                ; release the console key lines
+        sta CONSOL
+        lda CONSOL
+        and #$04                ; 0 = OPTION down
+        beq @option
         lda lastkb
         bmi @ctrl
         and #$40
@@ -241,13 +247,32 @@ scan_key:
         sta key
         inc keyseq
         rts
+@option:
+        lda keys,x              ; OPTION + key: F-keys and missing characters
+        ldx #opt_to - opt_from - 1
+@o1:    cmp opt_from,x
+        beq @o2
+        dex
+        bpl @o1
+        rts
+@o2:    lda opt_to,x
+        jmp @put
 @ctrl:  lda keys,x              ; CTRL + letter -> $01-$1A
         cmp #'a'
-        bcc @x
+        bcc @cursor
         cmp #'z'+1
-        bcs @x
+        bcs @none
         and #$1F
-        bne @put
+        jmp @put
+@cursor:
+        ldx #3                  ; CTRL + arrow -> WordStar codes
+@c1:    cmp cur_from,x
+        beq @c2
+        dex
+        bpl @c1
+@none:  rts
+@c2:    lda cur_to,x
+        jmp @put
 @caps:  lda caps
         eor #$FF
         sta caps
@@ -284,6 +309,15 @@ keys_shift:
         .assert keys_shift - keys = 64, error, "key table size"
 keys_end:
         .assert keys_end - keys_shift = 64, error, "shift table size"
+
+; $81-$8A = F1-F10, the engine makes escape sequences of them
+opt_from:
+        .byte "1234567890,.-/"
+opt_to: .byte $81,$82,$83,$84,$85,$86,$87,$88,$89,$8A, "{}~`"
+        .assert * - opt_to = opt_to - opt_from, error, "option table size"
+cur_from:
+        .byte "-=+*"            ; up, down, left, right
+cur_to: .byte 'E'-64, 'X'-64, 'S'-64, 'D'-64
 
 dl_tpl: .byte $70,$70,$70, $4F
         .word CARTWIN

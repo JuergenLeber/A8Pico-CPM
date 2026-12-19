@@ -154,7 +154,7 @@ Own files can be read and written with absolute paths (`/SYS` and some system fi
 
 1. **Z80 core:** done, `engine/z80.c` (own instruction-level core, about 5 KB of Thumb code). Passes ZEXDOC, ZEXALL (`make -j2 zex`) and the unit tests (`make test`). Estimate without flash cache misses: equivalent to a Z80 at about 20 MHz while it runs. 64 KB Z80 RAM go into `desc->work_base`.
    **Z80 console:** runs on hardware (800XL, 1.6.56): **18.7 MHz Z80 equivalent while running, 11.4 MHz overall**. `A8CPM.MPE` = `engine/cpm.c` + `client/cpm.s`:
-   - `$31` RESET = cold start; `$30` RUN = one slice of up to 12 ms, `$D5E0` = ASCII key, `$D5E1` = key sequence number
+   - `$31` RESET = cold start; `$30` RUN = one slice of up to 12 ms, `$D5E0` = ASCII key or `$81`–`$8A` for F1–F10 (Option + 1…0; the engine sends `Esc P`…`Esc Y`), `$D5E1` = key sequence number
    - status `$02` = new screen, `$00` = unchanged, no page switch
    - screen: 80x24 characters of 4x8 pixels as an ANTIC F bitmap, 40 bytes per line. Lines 0–101 at `$A000`, lines 102–191 at `$B000` (ANTIC cannot cross a 4 KB boundary). The engine redraws the whole bitmap for every new screen. Confirmed on hardware
    - BIOS at `FA00h`: JP table as in CP/M 2.2, each target is `OUT (function),A` / `RET`. CONIN without a key ends the slice and is repeated in the next one

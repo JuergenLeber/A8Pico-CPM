@@ -8,6 +8,7 @@ sim_client.py — end-to-end simulation without hardware:
                 [--store DIR] [--fail N] [--no-services]
       types the text on the simulated keyboard (after a start-up phase; \\p = pause), ends when
       everything has been typed and checks that the screen contains --expect.
+      \\x81-\\x8a = F1-F10, \\u2191 \\u2193 \\u2190 \\u2192 = cursor keys.
       --png saves the bitmap of an ANTIC mode F screen.
       --store keeps the files of the simulated cartridge storage in a host folder.
       --fail N: writing to the storage fails after N successful writes.
@@ -90,6 +91,15 @@ for base, row in ((0, "lj;\0\0k+*o\0pu\ni-=v\0c\0\0bxz4\x0036\x1b521, .n\0m/\0r\
             KEYS.setdefault(ch, base | code)
 for ch in 'abcdefghijklmnopqrstuvwxyz':      # CTRL + letter = \x01..\x1a (if no own key)
     KEYS.setdefault(chr(ord(ch) & 0x1F), 0x80 | KEYS[ch])
+
+
+OPTION = 0x100                               # console key held down with the key
+for ch, base in zip('{}~`', ',.-/'):
+    KEYS[ch] = OPTION | KEYS[base]
+for i, base in enumerate('1234567890'):      # \x81..\x8a = F1..F10
+    KEYS[chr(0x81 + i)] = OPTION | KEYS[base]
+for ch, base in zip('\u2191\u2193\u2190\u2192', '-=+*'):      # cursor keys
+    KEYS[ch] = 0x80 | KEYS[base]
 
 
 def bitmap_text(lines, png=None):
@@ -205,8 +215,12 @@ def main():
     def rd_kbcode(addr):
         ch = typed() if text is not None else None
         if ch is not None:
-            state['kb'] = KEYS[ch]
+            state['kb'] = KEYS[ch] & 0xFF
         return state['kb']
+
+    def rd_consol(addr):
+        ch = typed() if text is not None else None
+        return 3 if ch is not None and KEYS[ch] & OPTION else 7
 
     def rd_skstat(addr):
         if text is not None:
@@ -219,6 +233,7 @@ def main():
     mem.subscribe_to_read(range(0xA000, 0xC000), rd_cart)
     mem.subscribe_to_read(range(0xD500, 0xD600), rd_d5)
     mem.subscribe_to_write(range(0xD500, 0xD600), wr_d5)
+    mem.subscribe_to_read([0xD01F], rd_consol)
     mem.subscribe_to_read([0xD20F], rd_skstat)
     mem.subscribe_to_read([0xD209], rd_kbcode)
 

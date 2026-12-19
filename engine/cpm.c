@@ -3,7 +3,8 @@
  *
  * Commands from the Atari client ($D5EF):
  *   $31 RESET  cold start; always replies with a screen (status 2)
- *   $30 RUN    one time slice. args[0] = ASCII key, args[1] = key sequence number
+ *   $30 RUN    one time slice. args[0] = ASCII key or $81-$8A for F1-F10 (the Z80 gets
+ *              ESC P to ESC Y, F1-F4 as on the VT52), args[1] = key sequence number
  *              (a key is new if the number differs from the last one)
  * Return: 2 = new screen in the 8 KB page: ANTIC mode F bitmap, 192 lines of 40 bytes.
  *             ANTIC cannot cross a 4 KB boundary within a line, so lines 102-191 start
@@ -217,6 +218,15 @@ static void con_dec(uint32_t v)
     uint32_t q = udiv(v, 10);
     if (q) con_dec(q);
     con_out('0' + v - q * 10);
+}
+
+/* keyboard buffer; a full one drops the key */
+static void key_put(uint32_t c)
+{
+    uint32_t next = (g_kin + 1u) & (sizeof g_keys - 1);
+    if (next == g_kout) return;
+    g_keys[g_kin] = (uint8_t)c;
+    g_kin = (uint8_t)next;
 }
 
 static void font_init(void)
@@ -805,11 +815,13 @@ uint32_t a8_command(uint32_t cmd, const uint8_t *args, uint8_t *page8k,
     case CMD_RUN:
         if (!g_booted) cold_start(g_z.mem);
         if (args[1] != g_kseq) {
-            uint32_t next = (g_kin + 1u) & (sizeof g_keys - 1);
+            uint32_t key = args[0], fkey = key - 0x81;
             g_kseq = args[1];
-            if (next != g_kout) {
-                g_keys[g_kin] = args[0];
-                g_kin = (uint8_t)next;
+            if (fkey >= 10) {
+                key_put(key);
+            } else if (((g_kout - g_kin - 1u) & (sizeof g_keys - 1)) >= 2) {
+                key_put(0x1B);                  /* both or none */
+                key_put('P' + fkey);
             }
         }
         run_slice();

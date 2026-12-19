@@ -15,3 +15,7 @@ EXPORT B:NAME.EXT     copies a file to that folder,
                       replaces an existing one
 DUMP ASM.COM   long output: Ctrl-S stops it,
          then Ctrl-Q continues, Ctrl-C cancels
+
+Keys: Ctrl + cursor = Ctrl-E X S D
+      Option + 1..9, 0 = F1..F10 (Esc P..Y)
+      Option + , . - /  = { } ~ `

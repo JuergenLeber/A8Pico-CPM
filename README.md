@@ -61,6 +61,13 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
   and 8 MB per folder. `CD` shows the subfolders, `CD NAME` lets C: show one of them (`CD ..` one
   up, `CD /` back to `/CPM/C`); `EXPORT` writes to the selected folder. The folder is read again after every return to the CP/M prompt.
 
+| Atari keys | CP/M program gets |
+|---|---|
+| Ctrl + cursor key | `^E` up, `^X` down, `^S` left, `^D` right (WordStar) |
+| Option + `1`…`9`, `0` | F1–F10 as `Esc P` to `Esc Y` (F1–F4 as on the VT52) |
+| Option + `,` `.` `-` `/` | `{` `}` `~` `` ` `` |
+| Shift + Backspace | Delete (`7Fh`) |
+
 The terminal understands the ADM-3A control codes and the common VT52 escape sequences (list in
 `engine/cpm.c`), so install programs for "ADM-3A" or "VT52". A red border means that the engine does
 not answer.
