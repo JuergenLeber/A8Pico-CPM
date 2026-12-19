@@ -86,6 +86,7 @@ extern const uint8_t cpm_sys[], disk_a[], disk_a_end[];     /* blobs.s */
 static z80_t    g_z;
 static uint8_t  g_scr[ROWS * COLS];         /* ASCII, bit 7 = inverse */
 static uint8_t  g_cx, g_cy, g_dirty;        /* g_cx == COLS: wrap before the next character */
+static uint8_t  g_savex, g_savey;           /* ESC j */
 static uint8_t  g_inv, g_esc, g_row;        /* inverse mode, escape state, row of ESC Y */
 static uint8_t  g_font[128 * 8];            /* rows as low nibbles, in RAM for speed */
 static uint8_t  g_keys[32], g_kin, g_kout, g_kseq;
@@ -127,11 +128,14 @@ static uint32_t udiv(uint32_t n, uint32_t d)
 }
 
 /* ---------------------------------------------------------------- terminal */
-/* ADM-3A control codes plus the VT52 escape sequences that do not conflict:
+/* ADM-3A control codes plus the escape sequences of the VT52 and the Heath/Zenith H19:
  *   ^H left  ^J down  ^K up  ^L right  ^^ home  ^Z clear
  *   ESC = r c, ESC Y r c   cursor to row r, column c (both + 20h)
  *   ESC A/B/C/D  up/down/right/left   ESC H home   ESC E clear   ESC I up, scrolls
  *   ESC J / K    clear to end of screen / line      ESC p / q     inverse on / off
+ *   ESC b / o    clear to start of screen / line    ESC l         clear line
+ *   ESC L / M    insert / delete line               ESC N         delete character
+ *   ESC j / k    save / restore cursor              ESC x n, ESC y n   ignored
  */
 static void blank(uint32_t from, uint32_t to)
 {
@@ -144,23 +148,34 @@ static void scr_clear(void)
     g_cx = g_cy = 0;
 }
 
+static void line_delete(uint32_t row);
+
 static void line_feed(void)
 {
     if (g_cy < ROWS - 1) { g_cy++; return; }
-    for (uint32_t i = 0; i < (ROWS - 1) * COLS; i++) g_scr[i] = g_scr[i + COLS];
-    blank((ROWS - 1) * COLS, ROWS * COLS);
+    line_delete(0);
 }
 
-static void line_up_scroll(void)
+/* the lines from 'row' on move down / up */
+static void line_insert(uint32_t row)
 {
-    if (g_cy) { g_cy--; return; }
-    for (uint32_t i = ROWS * COLS; i-- > COLS;) g_scr[i] = g_scr[i - COLS];
-    blank(0, COLS);
+    for (uint32_t i = ROWS * COLS; i-- > (row + 1) * COLS;) g_scr[i] = g_scr[i - COLS];
+    blank(row * COLS, (row + 1) * COLS);
+}
+
+static void line_delete(uint32_t row)
+{
+    for (uint32_t i = row * COLS; i < (ROWS - 1) * COLS; i++) g_scr[i] = g_scr[i + COLS];
+    blank((ROWS - 1) * COLS, ROWS * COLS);
 }
 
 static void escape(uint32_t c)
 {
-    uint32_t pos = g_cy * COLS + (g_cx < COLS ? g_cx : COLS - 1);
+    uint32_t line = g_cy * COLS, pos = line + (g_cx < COLS ? g_cx : COLS - 1);
+    if (g_esc == 4) {                           /* parameter of ESC x, ESC y */
+        g_esc = 0;
+        return;
+    }
     if (g_esc == 2) {                           /* row */
         g_row = (uint8_t)(c - 0x20);
         g_esc = 3;
@@ -182,9 +197,21 @@ static void escape(uint32_t c)
     case 'D': if (g_cx) g_cx--; break;
     case 'E': scr_clear(); break;
     case 'H': g_cx = g_cy = 0; break;
-    case 'I': line_up_scroll(); break;
+    case 'I': if (g_cy) g_cy--; else line_insert(0); break;
     case 'J': blank(pos, ROWS * COLS); break;
-    case 'K': blank(pos, (g_cy + 1u) * COLS); break;
+    case 'K': blank(pos, line + COLS); break;
+    case 'b': blank(0, pos + 1); break;
+    case 'o': blank(line, pos + 1); break;
+    case 'l': blank(line, line + COLS); break;
+    case 'L': line_insert(g_cy); g_cx = 0; break;
+    case 'M': line_delete(g_cy); g_cx = 0; break;
+    case 'N':
+        for (; pos < line + COLS - 1; pos++) g_scr[pos] = g_scr[pos + 1];
+        g_scr[pos] = ' ';
+        break;
+    case 'j': g_savex = g_cx; g_savey = g_cy; break;
+    case 'k': g_cx = g_savex; g_cy = g_savey; break;
+    case 'x': case 'y': g_esc = 4; break;
     case 'p': g_inv = 0x80; break;
     case 'q': g_inv = 0; break;
     }
@@ -780,7 +807,7 @@ static void cold_start(uint8_t *mem)
     for (uint32_t i = 0; i < 0x10000; i++) mem[i] = 0;
     g_kin = g_kout = g_kseq = g_bench = 0;
     g_bt = g_bus = g_bstart = 0;
-    g_inv = g_esc = 0;
+    g_inv = g_esc = g_savex = g_savey = 0;
     for (uint32_t i = 0; i < sizeof C_DIR; i++) g_cdir[i] = C_DIR[i];
     font_init();
     scr_clear();

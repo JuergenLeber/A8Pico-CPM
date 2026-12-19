@@ -68,8 +68,9 @@ Press a key to switch between command `$20` (text) and `$21` (hex dump of the la
 | Option + `,` `.` `-` `/` | `{` `}` `~` `` ` `` |
 | Shift + Backspace | Delete (`7Fh`) |
 
-The terminal understands the ADM-3A control codes and the common VT52 escape sequences (list in
-`engine/cpm.c`), so install programs for "ADM-3A" or "VT52". A red border means that the engine does
+The terminal understands the ADM-3A control codes and the escape sequences of the VT52 and the Heath/Zenith H19
+(list in `engine/cpm.c`). Install programs for "Heath/Zenith H19" (H89) if possible, otherwise for
+"VT52" or "ADM-3A". A red border means that the engine does
 not answer.
 
 The build downloads CP/M 2.2 (Digital Research) from the z80pack project. It is not part of this

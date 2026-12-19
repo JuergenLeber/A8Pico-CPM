@@ -19,3 +19,6 @@ DUMP ASM.COM   long output: Ctrl-S stops it,
 Keys: Ctrl + cursor = Ctrl-E X S D
       Option + 1..9, 0 = F1..F10 (Esc P..Y)
       Option + , . - /  = { } ~ `
+
+Terminal: install programs for Heath/Zenith H19,
+          VT52 or ADM-3A

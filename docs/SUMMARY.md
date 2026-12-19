@@ -171,7 +171,7 @@ Own files can be read and written with absolute paths (`/SYS` and some system fi
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer
 
    Later: check whether `desc+0x74` (TIMER_IRQ_3) can keep the Z80 running without the Atari's clock.
-3. **BIOS:** CONIN gets key codes via the arguments `$D5E0…`; CONOUT writes into a terminal buffer (VT52/ADM-3A) in the engine; the engine renders, the Atari only displays.
+3. **BIOS:** CONIN gets key codes via the arguments `$D5E0…`; CONOUT writes into a terminal buffer (ADM-3A, VT52, Heath/Zenith H19) in the engine; the engine renders, the Atari only displays.
 4. **Drives:** done, see CP/M 2.2 above.
 5. **Client:** 80 columns via ANTIC F (320×192) straight from the cartridge window or from a RAM copy; CP/M keyboard mapping.
 
