@@ -52,8 +52,30 @@ $(B)/cpm.o: engine/cpm.c engine/z80.h engine/a8mpe_abi.h | $(B)
 $(B)/z80.o: engine/z80.c engine/z80.h | $(B)
 	$(CC) $(CFLAGS) -O2 -c $< -o $@
 
-$(B)/cpm.elf: $(B)/cpm.o $(B)/z80.o engine/engine.ld
-	$(LD) -T engine/engine.ld --emit-relocs -Map $(B)/cpm.map -o $@ $(B)/cpm.o $(B)/z80.o
+# CP/M 2.2 (Digital Research) is downloaded, not part of this repo
+CPMURL  = https://raw.githubusercontent.com/udo-munk/z80pack/master/cpmsim
+CPMDIR  = $(B)/cpm22
+CPMSUM_cpm.bin     = f347038cca279081054a7cbb218af2a7618da4ddaa43c7e578838143314b0c5b
+CPMSUM_cpm22-1.dsk = 86ac7cb1bdd6bac05fe6299b50f94cb26a047022ce00135fbecf7bbc5d3303d2
+DISKFILES = $(wildcard disk/*)
+
+$(CPMDIR)/cpm.bin: CPMPATH = srccpm2/cpm.bin
+$(CPMDIR)/cpm22-1.dsk: CPMPATH = disks/library/cpm22-1.dsk
+$(CPMDIR)/cpm.bin $(CPMDIR)/cpm22-1.dsk:
+	mkdir -p $(CPMDIR)
+	curl -fsSL -o $@.tmp $(CPMURL)/$(CPMPATH)
+	echo "$(CPMSUM_$(@F))  $@.tmp" | shasum -a 256 -c -
+	mv $@.tmp $@
+
+$(CPMDIR)/cpm22.sys: $(CPMDIR)/cpm.bin $(CPMDIR)/cpm22-1.dsk tools/mkdisk.py $(DISKFILES)
+	$(PY) tools/mkdisk.py $(CPMDIR)/cpm.bin $(CPMDIR)/cpm22-1.dsk $@ $(CPMDIR)/diska.img --add $(DISKFILES)
+
+$(B)/blobs.o: engine/blobs.s $(CPMDIR)/cpm22.sys
+	$(CC) --target=thumbv6m-none-eabi -mcpu=cortex-m0plus -c -Wa,-I$(CPMDIR) $< -o $@
+
+CPMOBJ = $(B)/cpm.o $(B)/z80.o $(B)/blobs.o
+$(B)/cpm.elf: $(CPMOBJ) engine/engine.ld
+	$(LD) -T engine/engine.ld --emit-relocs -Map $(B)/cpm.map -o $@ $(CPMOBJ)
 
 $(B)/cpm.a8r: $(B)/cpm.elf tools/a8pack.py
 	$(PY) tools/a8pack.py engine $< $@
@@ -64,7 +86,7 @@ $(B)/cpm.bin: client/cpm.s client/client.cfg | $(B)
 
 $(B)/A8CPM.MPE: $(B)/cpm.bin $(B)/cpm.a8r
 	$(PY) tools/a8pack.py package $@ --client $(B)/cpm.bin --engine $(B)/cpm.a8r \
-	    --id A8CPM --title "A8Pico-CPM (Z80 echo test)"
+	    --id A8CPM --title "A8Pico-CPM (CP/M 2.2)"
 
 $(B)/A8HELLO.MPE: $(B)/client.bin $(B)/engine.a8r
 	$(PY) tools/a8pack.py package $@ --client $(B)/client.bin --engine $(B)/engine.a8r \
@@ -78,7 +100,7 @@ sim: $(B)/A8HELLO.MPE
 	$(PY) tools/sim_client.py $(FW) $(B)/A8HELLO.MPE --mode vm --keys 1
 
 sim-cpm: $(B)/A8CPM.MPE
-	$(PY) tools/sim_client.py $(FW) $(B)/A8CPM.MPE --type "Hello, Z80! 123\n" --expect "Hello, Z80! 123"
+	$(PY) tools/sim_client.py $(FW) $(B)/A8CPM.MPE --type "dir b:\n\ppip b:=a:readme.txt\n\p\ptype b:readme.txt\n\p" --expect "PIP B:=A:README.TXT   copies a file"
 
 probe: $(B)/A8HELLO.MPE
 	$(PY) tools/fwprobe.py $(FW) $(B)/A8HELLO.MPE
@@ -111,4 +133,4 @@ clean:
 	rm -rf $(B)
 
 .PHONY: all check sim sim-cpm probe test zex zexdoc zexall clean
-.SECONDARY:
+.PRECIOUS: $(B)/%.com

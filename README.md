@@ -45,12 +45,19 @@ ENGINE RUNNING - READY FOR CP/M :-)
 
 Press a key to switch between command `$20` (text) and `$21` (hex dump of the launch descriptor).
 
-### Z80 test package
+### CP/M package
 
-`build/A8CPM.MPE` runs a small Z80 program on the RP2040: it measures the emulation speed and then
-echoes what you type (Ctrl-C restarts it). SELECT switches between direct display from the cartridge
-window (black border) and a copy in Atari RAM (blue border). A red border means that the engine does
-not answer.
+`build/A8CPM.MPE` boots CP/M 2.2 (64K) on the RP2040. So far it has a 40x24 terminal and two drives:
+
+- **A:** read-only disk in the cartridge with the Digital Research tools, `SPEED.COM` (measures the
+  emulation speed) and all files from `disk/`. Writing to it gives "Bad Sector".
+- **B:** 16 KB RAM disk, empty after every start
+
+SELECT switches between direct display from the cartridge window (black border) and a copy in Atari
+RAM (blue border). A red border means that the engine does not answer.
+
+The build downloads CP/M 2.2 (Digital Research) from the z80pack project. It is not part of this
+repository and not covered by its license.
 
 ### Testing without hardware
 
@@ -60,7 +67,7 @@ rename it to `firmware/A8PicoCart-MPE.uf2`). It is not part of this repository.
 ```sh
 make check   # runs the firmware's own A8R1 validator (Unicorn) + an engine test run
 make sim     # end-to-end simulation: 6502 client (py65) ↔ bus model ↔ ARM engine (Unicorn)
-make sim-cpm # the same for the Z80 package, with text typed on the simulated keyboard
+make sim-cpm # the same for the CP/M package, with commands typed on the simulated keyboard
 make probe   # compatibility check of a new firmware version against the known interface
 
 make test      # Z80 core unit tests (no firmware needed)
@@ -91,7 +98,8 @@ and the CP/M roadmap are in **[docs/SUMMARY.md](docs/SUMMARY.md)**; the C view i
 engine/     cpm.c, z80.c, hello.c, engine.ld, a8mpe_abi.h   RP2040 side (C, clang/lld)
 tests/      z80_unit.c, z80_com.c                host tests for the Z80 core
 client/     cpm.s, client.s (hello), client.cfg  Atari side (ca65), 8 KB cartridge images
-tools/      a8pack.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
+tools/      a8pack.py, mkdisk.py, fwcheck.py, sim_client.py, fwprobe.py, re/ (analysis tools)
+disk/       files that are added to drive A:
 docs/       SUMMARY.md
 .vscode/    build/check/sim tasks
 ```

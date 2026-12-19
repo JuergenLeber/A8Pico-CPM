@@ -5,7 +5,7 @@ sim_client.py — end-to-end simulation without hardware:
 
   sim_client.py <firmware.uf2> <PACKAGE.MPE> [--mode vm|fb] [--keys N]
   sim_client.py <firmware.uf2> <PACKAGE.MPE> --type "text\\n" [--expect "text"] [--select]
-      types the text on the simulated keyboard (after a start-up phase), ends when
+      types the text on the simulated keyboard (after a start-up phase; \\p = pause), ends when
       everything has been typed and checks that the screen contains --expect.
       --select presses SELECT once before typing.
 
@@ -80,7 +80,8 @@ for base, row in ((0, "lj;\0\0k+*o\0pu\ni-=v\0c\0\0bxz4\x0036\x1b521, .n\0m/\0r\
     for code, ch in enumerate(row):
         if ch != '\0':
             KEYS.setdefault(ch, base | code)
-KEYS['\x03'] = 0x80 | 0x12                 # CTRL-C
+for ch in 'abcdefghijklmnopqrstuvwxyz':      # CTRL + letter = \x01..\x1a (if no own key)
+    KEYS.setdefault(chr(ord(ch) & 0x1F), 0x80 | KEYS[ch])
 
 
 def main():
@@ -92,7 +93,7 @@ def main():
         return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
     text, expect = opt('--type'), opt('--expect')
     if text is not None:
-        text = text.encode().decode('unicode_escape')
+        text = text.replace('\\p', '\\0' * 10).encode().decode('unicode_escape')   # \p = pause of 60 frames
     START, HOLD = 90, 6                     # frames: start-up phase, per key (half down, half up)
     # extract client + engine
     n = struct.unpack_from('<I', pkg, 0x14)[0]
@@ -170,7 +171,7 @@ def main():
         n = state['frame'] - START
         if n < 0 or n // HOLD >= len(text) or n % HOLD >= HOLD // 2:
             return None
-        return text[n // HOLD]
+        return text[n // HOLD] if text[n // HOLD] != '\0' else None
 
     def rd_kbcode(addr):
         ch = typed() if text is not None else None

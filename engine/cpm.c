@@ -1,5 +1,5 @@
 /*
- * cpm.c — A8R1 engine: Z80 with a minimal BIOS and a 40x24 terminal
+ * cpm.c — A8R1 engine: CP/M 2.2 on the Z80 core, BIOS and a 40x24 terminal
  *
  * Commands from the Atari client ($D5EF):
  *   $31 RESET  cold start; always replies with a screen (status 2)
@@ -9,8 +9,11 @@
  *         0 = screen unchanged. The firmware changes banks only on status 2; the client
  *         then has to select the new bank ($D501) by writing to $D500+bank.
  *
- * Z80 side: JP table at BIOS like CP/M 2.2; every target is OUT (function),A / RET
- * and z80_out() does the work. For now a built-in echo program runs at 0100h.
+ * Z80 side: original CCP (E400h) and BDOS (EC06h) for 64K. The BIOS is a JP table at
+ * FA00h; every target is OUT (function),A / RET and z80_out() does the work.
+ *
+ * Drives: A: = read-only image in flash, B: = 16 KB RAM disk in the work RAM behind
+ * the Z80 memory. Both have 1 KB blocks, 64 sectors per track and no skew.
  */
 #include "a8mpe_abi.h"
 #include "z80.h"
@@ -27,10 +30,28 @@
 #define SLICE_T     500000      /* upper limit in case the timer does not run */
 #define CHUNK_T     4000        /* T-states between two looks at the timer */
 
-#define BIOS        0xFE00
+/* Z80 memory map, 64K system */
+#define CCP         0xE400
+#define BDOS        0xEC06
+#define BIOS        0xFA00
 #define BIOS_STUBS  (BIOS + 0x40)
+#define DPH         (BIOS + 0x80)       /* 16 bytes per drive */
+#define DPB         (BIOS + 0xA0)       /* 16 bytes per drive (15 used) */
+#define DIRBUF      (BIOS + 0x100)
+#define ALV         (BIOS + 0x180)      /* 32 bytes per drive = up to 256 blocks */
+#define IOBYTE      0x0003
+#define CDISK       0x0004
+#define SYS_SIZE    (BIOS - CCP)
 #define BIOS_FUNCS  17
-enum { F_BOOT, F_WBOOT, F_CONST, F_CONIN, F_CONOUT, F_BENCH = 0x40 };
+enum { F_BOOT, F_WBOOT, F_CONST, F_CONIN, F_CONOUT, F_LIST, F_PUNCH, F_READER, F_HOME,
+       F_SELDSK, F_SETTRK, F_SETSEC, F_SETDMA, F_READ, F_WRITE, F_LISTST, F_SECTRAN,
+       F_BENCH = 0x40 };                /* not part of CP/M, used by SPEED.COM */
+
+#define DRIVES      2
+#define SPT         64                  /* 128-byte sectors per track */
+#define RAMDISK     0x4000
+
+extern const uint8_t cpm_sys[], disk_a[], disk_a_end[];     /* blobs.s */
 
 #define COLS 40
 #define ROWS 24
@@ -41,6 +62,8 @@ static uint8_t  g_cx, g_cy, g_dirty;
 static uint8_t  g_keys[32], g_kin, g_kout, g_kseq;
 static uint8_t  g_wait;                     /* CONIN without a key: end the slice */
 static uint8_t  g_bench;                    /* 1 = start requested, 2 = report requested */
+static uint8_t  g_drive;
+static uint16_t g_track, g_sector, g_dma;
 static uint32_t g_bt, g_bus, g_bstart;      /* T-states, microseconds in slices, start */
 
 static uint32_t now_us(void)
@@ -108,76 +131,67 @@ static void render(uint8_t *p)
     p[g_cy * COLS + g_cx] ^= 0x80;                      /* cursor */
 }
 
-/* ---------------------------------------------------------------- Z80 program */
-static const uint8_t echo_prog[] = {
-    0x31, 0x00, 0xFE,   /* 0100        LD   SP,BIOS   */
-    0x21, 0x00, 0x02,   /* 0103        LD   HL,0200   */
-    0xCD, 0x4A, 0x01,   /* 0106        CALL PUTS      */
-    0x3E, 0x01,         /* 0109        LD   A,1       */
-    0xD3, 0x40,         /* 010B        OUT  (40),A    ; start measuring */
-    0x01, 0x00, 0x00,   /* 010D        LD   BC,0      */
-    0x7E,               /* 0110 BENCH: LD   A,(HL)    ; 74 T x 65536 */
-    0x23,               /* 0111        INC  HL        */
-    0xAA,               /* 0112        XOR  D         */
-    0x57,               /* 0113        LD   D,A       */
-    0xCD, 0x49, 0x01,   /* 0114        CALL DUMMY     */
-    0x0B,               /* 0117        DEC  BC        */
-    0x78,               /* 0118        LD   A,B       */
-    0xB1,               /* 0119        OR   C         */
-    0x20, 0xF4,         /* 011A        JR   NZ,BENCH  */
-    0xAF,               /* 011C        XOR  A         */
-    0xD3, 0x40,         /* 011D        OUT  (40),A    ; print result */
-    0x21, 0x00, 0x03,   /* 011F        LD   HL,0300   */
-    0xCD, 0x4A, 0x01,   /* 0122        CALL PUTS      */
-    0xCD, 0x09, 0xFE,   /* 0125 NEXT:  CALL CONIN     */
-    0xFE, 0x03,         /* 0128        CP   3         ; ^C = warm start */
-    0xCA, 0x00, 0x00,   /* 012A        JP   Z,0       */
-    0x4F,               /* 012D        LD   C,A       */
-    0xFE, 0x08,         /* 012E        CP   8         */
-    0x20, 0x0A,         /* 0130        JR   NZ,ECHO   */
-    0xCD, 0x0C, 0xFE,   /* 0132        CALL CONOUT    ; erase: BS, space, BS */
-    0x0E, 0x20,         /* 0135        LD   C,' '     */
-    0xCD, 0x0C, 0xFE,   /* 0137        CALL CONOUT    */
-    0x0E, 0x08,         /* 013A        LD   C,8       */
-    0xCD, 0x0C, 0xFE,   /* 013C ECHO:  CALL CONOUT    */
-    0x79,               /* 013F        LD   A,C       */
-    0xFE, 0x0D,         /* 0140        CP   13        */
-    0x0E, 0x0A,         /* 0142        LD   C,10      */
-    0xCC, 0x0C, 0xFE,   /* 0144        CALL Z,CONOUT  */
-    0x18, 0xDC,         /* 0147        JR   NEXT      */
-    0xC9,               /* 0149 DUMMY: RET            */
-    0x7E,               /* 014A PUTS:  LD   A,(HL)    */
-    0x23,               /* 014B        INC  HL        */
-    0xB7,               /* 014C        OR   A         */
-    0xC8,               /* 014D        RET  Z         */
-    0x4F,               /* 014E        LD   C,A       */
-    0xCD, 0x0C, 0xFE,   /* 014F        CALL CONOUT    */
-    0x18, 0xF6,         /* 0152        JR   PUTS      */
-};
-static const char msg_hello[] = "A8PICO-CPM: Z80 RUNNING ON THE RP2040\r\n\r\nMeasuring speed...\r\n";
-static const char msg_echo[]  = "\r\nType something. Ctrl-C restarts.\r\n>";
-
-static void put(uint8_t *dst, const void *src, uint32_t n)
+/* ---------------------------------------------------------------- disks */
+static uint32_t disk_size(uint32_t drive)
 {
-    const uint8_t *s = src;
-    while (n--) *dst++ = *s++;
+    return drive ? RAMDISK : (uint32_t)(disk_a_end - disk_a);
 }
 
-static void boot(uint8_t *mem)
+/* returns the BIOS result: 0 = OK, 1 = error */
+static uint8_t disk_io(uint8_t *mem, int write)
 {
-    z80_init(&g_z, mem);
-    mem[0] = 0xC3; mem[1] = (BIOS + 3) & 0xFF; mem[2] = (BIOS + 3) >> 8;
+    uint32_t pos = ((uint32_t)g_track * SPT + g_sector) * 128;
+    uint8_t *ram = mem + 0x10000;
+
+    if (g_drive >= DRIVES || g_sector >= SPT || pos >= disk_size(g_drive) || (write && !g_drive))
+        return 1;
+    for (uint32_t i = 0; i < 128; i++) {
+        uint8_t *m = &mem[(uint16_t)(g_dma + i)];
+        if (write) ram[pos + i] = *m;
+        else *m = g_drive ? ram[pos + i] : disk_a[pos + i];
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- system start */
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void jump(uint8_t *p, uint32_t to) { p[0] = 0xC3; put16(p + 1, to); }
+
+static void make_bios(uint8_t *mem)
+{
     for (uint32_t i = 0; i < BIOS_FUNCS; i++) {
-        uint8_t *jp = mem + BIOS + 3 * i, *stub = mem + BIOS_STUBS + 3 * i;
-        jp[0] = 0xC3;
-        jp[1] = (uint8_t)(BIOS_STUBS + 3 * i);
-        jp[2] = BIOS_STUBS >> 8;
+        uint8_t *stub = mem + BIOS_STUBS + 3 * i;
+        jump(mem + BIOS + 3 * i, BIOS_STUBS + 3 * i);
         stub[0] = 0xD3; stub[1] = (uint8_t)i; stub[2] = 0xC9;
     }
-    put(mem + 0x100, echo_prog, sizeof echo_prog);
-    put(mem + 0x200, msg_hello, sizeof msg_hello);
-    put(mem + 0x300, msg_echo, sizeof msg_echo);
-    g_z.pc = 0x100;
+    for (uint32_t d = 0; d < DRIVES; d++) {
+        uint8_t *h = mem + DPH + 16 * d, *b = mem + DPB + 16 * d;
+        put16(h + 8, DIRBUF);                   /* XLT, scratch and CSV stay 0 */
+        put16(h + 10, DPB + 16 * d);
+        put16(h + 14, ALV + 32 * d);
+        put16(b, SPT);
+        b[2] = 3; b[3] = 7; b[4] = 0;           /* BSH, BLM, EXM: 1 KB blocks */
+        put16(b + 5, disk_size(d) / 1024 - 1);  /* DSM */
+        put16(b + 7, 63);                       /* DRM: 64 directory entries = 2 blocks */
+        b[9] = 0xC0;                            /* AL0; AL1, CKS, OFF = 0 */
+    }
+}
+
+/* warm start: reload CCP and BDOS; the rest of the memory stays as it is (SAVE) */
+static void boot(uint8_t *mem)
+{
+    for (uint32_t i = 0; i < SYS_SIZE; i++) mem[CCP + i] = cpm_sys[i];
+    make_bios(mem);
+    jump(mem, BIOS + 3);
+    jump(mem + 5, BDOS);
+    if ((mem[CDISK] & 15) >= DRIVES) mem[CDISK] = 0;
+    g_drive = 0;
+    g_track = g_sector = 0;
+    g_dma = 0x80;
+    z80_init(&g_z, mem);
+    g_z.sp = 0x80;
+    g_z.c = mem[CDISK];
+    g_z.pc = CCP;
 }
 
 /* ---------------------------------------------------------------- BIOS */
@@ -188,7 +202,6 @@ void z80_out(z80_t *z, uint16_t port, uint8_t val)
     switch (port & 0xFF) {
     case F_BOOT:
     case F_WBOOT:
-        con_str("\r\n");
         boot(z->mem);
         break;
     case F_CONST:
@@ -206,6 +219,26 @@ void z80_out(z80_t *z, uint16_t port, uint8_t val)
     case F_CONOUT:
         con_out(z->c);
         break;
+    case F_READER:
+        z->a = 0x1A;                    /* end of file */
+        break;
+    case F_HOME:
+        g_track = 0;
+        break;
+    case F_SELDSK:
+        z->hl = 0;
+        if (z->c < DRIVES) {
+            g_drive = z->c;
+            z->hl = (uint16_t)(DPH + 16 * z->c);
+        }
+        break;
+    case F_SETTRK: g_track = z->bc; break;
+    case F_SETSEC: g_sector = z->bc; break;
+    case F_SETDMA: g_dma = z->bc; break;
+    case F_READ:   z->a = disk_io(z->mem, 0); break;
+    case F_WRITE:  z->a = disk_io(z->mem, 1); break;
+    case F_LISTST: z->a = 0xFF; break;          /* no printer: LIST accepts and drops */
+    case F_SECTRAN: z->hl = z->bc; break;
     case F_BENCH:
         g_bench = val ? 1 : 2;
         z->stop = 1;
@@ -251,16 +284,18 @@ static void run_slice(void)
 static void cold_start(uint8_t *mem)
 {
     for (uint32_t i = 0; i < 0x10000; i++) mem[i] = 0;
+    for (uint32_t i = 0; i < RAMDISK; i++) mem[0x10000 + i] = 0xE5;     /* empty directory */
     g_kin = g_kout = g_kseq = g_bench = 0;
     g_bt = g_bus = g_bstart = 0;
     scr_clear();
+    con_str("A8PICO-CPM  64K CP/M 2.2\r\nA: ROM disk  B: 16K RAM disk\r\n");
     boot(mem);
     g_dirty = 1;
 }
 
 int a8_entry(const a8_launch_t *desc)
 {
-    if (!desc || desc->version != 1 || desc->size < 0xAC || desc->work_size < 0x10000)
+    if (!desc || desc->version != 1 || desc->size < 0xAC || desc->work_size < 0x10000 + RAMDISK)
         return 0;
     cold_start(desc->work_base);
     return 1;

@@ -24,7 +24,8 @@ A8Pico-CPM/
 ├── engine/
 │   ├── hello.c              hello engine V4 (entry + command handler)
 │   ├── engine.ld            linker script (image @0, globals @0x01000000)
-│   ├── cpm.c                Z80 engine: time slices, BIOS calls, 40x24 terminal
+│   ├── cpm.c                CP/M engine: time slices, BIOS, disks, 40x24 terminal
+│   ├── blobs.s              includes CCP/BDOS and drive A: from build/cpm22
 │   ├── z80.c, z80.h         Z80 core, no RP2040 dependencies
 │   └── a8mpe_abi.h          interface (rev. 5, fields marked confirmed/likely/open)
 ├── tests/                   host tests for the Z80 core (make test, make zex)
@@ -33,6 +34,7 @@ A8Pico-CPM/
 │   ├── client.s             Atari client (ca65), 8 KB cartridge, runs from RAM at $2000, OS off
 │   └── client.cfg           ld65 layout
 ├── tools/
+│   ├── mkdisk.py            CP/M system file and drive A: from the z80pack downloads + disk/
 │   ├── a8pack.py            ELF → A8R1 → A8P1, `info` with all loader checks
 │   ├── fwcheck.py           firmware's own validator (located automatically) + engine test run
 │   ├── sim_client.py        end-to-end simulation 6502 + ARM with the measured protocol
@@ -136,11 +138,17 @@ SWD breakpoints (1.6.56): `0x10015CB0`/`0x10040278` (engine entry) and `0x10015C
 ## 8. Road to CP/M
 
 1. **Z80 core:** done, `engine/z80.c` (own instruction-level core, about 5 KB of Thumb code). Passes ZEXDOC, ZEXALL (`make -j2 zex`) and the unit tests (`make test`). Estimate without flash cache misses: equivalent to a Z80 at about 20 MHz while it runs. 64 KB Z80 RAM go into `desc->work_base`.
-   **Z80 echo package:** runs on hardware (800XL, 1.6.56): **18.7 MHz Z80 equivalent while running, 11.4 MHz overall**. `A8CPM.MPE` = `engine/cpm.c` + `client/cpm.s`:
+   **Z80 console:** runs on hardware (800XL, 1.6.56): **18.7 MHz Z80 equivalent while running, 11.4 MHz overall**. `A8CPM.MPE` = `engine/cpm.c` + `client/cpm.s`:
    - `$31` RESET = cold start; `$30` RUN = one slice of up to 12 ms, `$D5E0` = ASCII key, `$D5E1` = key sequence number
    - status `$02` = new screen (960 bytes of ANTIC 2 codes at `$A000`), `$00` = unchanged, no page switch
-   - BIOS at `FE00h`: JP table as in CP/M 2.2, each target is `OUT (function),A` / `RET`. CONIN without a key ends the slice and is repeated in the next one
+   - BIOS at `FA00h`: JP table as in CP/M 2.2, each target is `OUT (function),A` / `RET`. CONIN without a key ends the slice and is repeated in the next one
    - Display straight from `$A000`, keyboard and echo confirmed on hardware. The client switches banks in the vertical blank; SELECT = fall back to a RAM copy
+   **CP/M 2.2:** runs on hardware (800XL, 1.6.56): DIR, STAT, TYPE, PIP, SPEED.
+   - original CCP `E400h` and BDOS `EC06h`; a warm start reloads both from flash
+   - both drives: 1 KB blocks, 64 sectors per track, 64 directory entries, no skew
+   - A: = image in the engine (flash, read-only; a write returns a BIOS error). The 1.6.56 validator accepts engines of 384 KB, but not 512 KB
+   - B: = 16 KB RAM disk at `work_base + 0x10000`
+   - open: writable disks on the cartridge storage (`vm->open_map()`), 80 columns
 2. **Time slices:** the client periodically (e.g. per VBI) sends a `$30 RUN` command; the Z80 runs n cycles per call and returns:
    - `$D502…`: status bytes (output pending, cursor, drive activity)
    - `$A000` (8 KB): the screen (80×24 = 1920 bytes of text, or a ready-made ANTIC F bitmap of 7680 bytes that the client only has to display) or an output buffer
